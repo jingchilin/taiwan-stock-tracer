@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Taiwan Stock Tracer</title>
+<meta name="description" content="台股與 ETF 盤後分析：自選股、個人持股、匯出匯入。資料僅存於本機瀏覽器。">
+<meta name="theme-color" content="#0b2a4a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <img src="icons/icon-192.png" alt="" width="34" height="34">
+    <div>
+      <h1>Taiwan Stock Tracer</h1>
+      <p>台股與 ETF 盤後分析・PWA</p>
+    </div>
+  </div>
+  <button id="refreshBtn" class="btn primary" type="button">更新行情</button>
+</header>
+
+<p id="dataStatus" class="status" role="status">行情尚未載入。按「更新行情」抓取 FinMind 名稱表與自選／持股盤後資料。</p>
+
+<nav class="tabs" aria-label="主要功能">
+  <button type="button" data-tab="watch" class="tab active">自選股</button>
+  <button type="button" data-tab="portfolio" class="tab">個人持股</button>
+  <button type="button" data-tab="search" class="tab">個股查詢</button>
+  <button type="button" data-tab="data" class="tab">匯出／匯入</button>
+</nav>
+
+<main>
+  <!-- 自選股 -->
+  <section id="tab-watch" class="panel active">
+    <div class="row wrap gap">
+      <label>組合
+        <select id="groupSelect"></select>
+      </label>
+      <button id="groupUp" class="btn" type="button" title="組合上移">↑</button>
+      <button id="groupDown" class="btn" type="button" title="組合下移">↓</button>
+      <button id="groupAdd" class="btn" type="button">新增組合</button>
+      <button id="groupRename" class="btn" type="button">改名</button>
+      <button id="groupDelete" class="btn danger" type="button">刪除組合</button>
+    </div>
+    <form id="watchAddForm" class="row gap addform">
+      <div class="acwrap">
+        <input id="watchInput" type="text" autocomplete="off" placeholder="輸入代號或名稱，如 2330、台積、0050">
+        <ul id="watchSuggest" class="suggest" hidden></ul>
+      </div>
+      <button class="btn primary" type="submit">加入自選</button>
+    </form>
+    <div id="watchList" class="list"></div>
+    <p class="note">分數為「預測進場時機點」規則分數（均線趨勢／月線乖離／RSI／KD／量能／追高扣分），僅供參考、非買賣建議；歷史資料抓不到時顯示「無資料」。</p>
+  </section>
+
+  <!-- 個人持股 -->
+  <section id="tab-portfolio" class="panel">
+    <form id="posForm" class="gridform">
+      <div class="acwrap">
+        <input id="posCode" type="text" autocomplete="off" placeholder="代號或名稱">
+        <ul id="posSuggest" class="suggest" hidden></ul>
+      </div>
+      <input id="posShares" type="number" min="0" step="any" placeholder="股數">
+      <input id="posCost" type="number" min="0" step="any" placeholder="平均成本（可空）">
+      <button class="btn primary" type="submit" id="posSubmit">新增持股</button>
+      <button class="btn" type="button" id="posCancel" hidden>取消編輯</button>
+    </form>
+    <div id="portfolioSummary" class="summary"></div>
+    <div id="portfolioList" class="list"></div>
+    <p class="note">市值以最新盤後收盤價計算並標示資料日期；無行情時顯示「無資料」，不以舊價冒充。未實現損益僅在填了平均成本時計算，未含手續費與交易稅。</p>
+  </section>
+
+  <!-- 個股查詢 -->
+  <section id="tab-search" class="panel">
+    <form id="searchForm" class="row gap addform">
+      <div class="acwrap">
+        <input id="searchInput" type="text" autocomplete="off" placeholder="輸入代號或部分名稱查詢">
+        <ul id="searchSuggest" class="suggest" hidden></ul>
+      </div>
+      <button class="btn primary" type="submit">查詢</button>
+    </form>
+    <div id="searchResult"></div>
+  </section>
+
+  <!-- 匯出匯入 -->
+  <section id="tab-data" class="panel">
+    <h2>匯出</h2>
+    <p>把自選股組合與個人持股存成檔案，可備份或搬到另一台裝置。檔案只會下載到你的裝置，不會上傳。</p>
+    <div class="row wrap gap">
+      <button id="exportJson" class="btn primary" type="button">匯出 JSON</button>
+      <button id="exportCsv" class="btn" type="button">匯出 CSV</button>
+    </div>
+    <h2>匯入</h2>
+    <p>支援本 app 匯出的 JSON／CSV，也支援簡單格式 CSV：<code>code,shares,avgCost</code>（持股）或每行一個代號（加入目前自選組合）。匯入前會先預覽筆數，並讓你選「合併」或「覆蓋」。</p>
+    <div class="row wrap gap">
+      <label class="btn filebtn">選擇 JSON 檔匯入
+        <input id="importJsonFile" type="file" accept=".json,application/json" hidden>
+      </label>
+      <label class="btn filebtn">選擇 CSV 檔匯入
+        <input id="importCsvFile" type="file" accept=".csv,text/csv" hidden>
+      </label>
+    </div>
+    <div id="importPreview"></div>
+    <h2>範例檔</h2>
+    <p><a href="sample/sample-import.json" download>下載範例 JSON</a>／<a href="sample/sample-import.csv" download>下載範例 CSV</a>（內容為假資料，僅示範格式）。</p>
+    <h2>隱私</h2>
+    <p>自選股與持股只存在這台裝置的瀏覽器（localStorage）與你自己匯出的檔案裡，不會寫入程式碼或 repo。清除瀏覽器資料前請先匯出備份。</p>
+  </section>
+</main>
+
+<footer>
+  <p>Taiwan Stock Tracer v0.1.0・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
