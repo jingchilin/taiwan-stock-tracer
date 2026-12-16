@@ -1,0 +1,14 @@
+{
+  "app": "gu-hai-ming-deng-pwa",
+  "schemaVersion": 1,
+  "exportedAt": "2026-01-01T00:00:00.000Z",
+  "note": "範例假資料，僅示範匯入格式，請勿當真實持股",
+  "groups": [
+    { "name": "範例自選", "items": ["2330", "0050", "2317"] },
+    { "name": "範例高息", "items": ["0056", "00878"] }
+  ],
+  "portfolio": [
+    { "code": "2330", "shares": 1000, "avgCost": 1000 },
+    { "code": "0050", "shares": 2000, "avgCost": null }
+  ]
+}
