@@ -1,0 +1,16 @@
+{
+  "name": "Taiwan Stock Tracer",
+  "short_name": "TW Stock Tracer",
+  "description": "台股與 ETF 盤後分析：自選股、個人持股、匯出匯入。個人資料僅存於本機。",
+  "lang": "zh-Hant",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#0b2a4a",
+  "theme_color": "#0b2a4a",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
