@@ -1,5 +1,5 @@
 /* 股海明燈 PWA service worker：只快取 app 殼，行情一律走網路（不快取價格，避免舊價冒充新價） */
-const CACHE = "ghmd-shell-v0.2.0";
+const CACHE = "ghmd-shell-v0.3.0";
 const SHELL = [
   ".", "index.html", "styles.css", "app.js", "manifest.webmanifest",
   "icons/icon.svg"

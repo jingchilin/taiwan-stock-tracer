@@ -79,3 +79,13 @@ code{background:#eaf0f7;padding:1px 6px;border-radius:6px}
 #analysisBody h3{font-size:16px;margin:16px 0 8px}
 #analysisBody a{color:var(--accent);text-decoration:none;line-height:1.5}
 @media (max-width:560px){main{padding:10px 6px 24px}.panel{padding:12px}.bigprice .price{font-size:26px}}
+
+/* v0.3.0 第二階段 */
+.tabs{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:8px;scrollbar-width:thin}
+.tab{flex:0 0 auto;white-space:nowrap}
+.progress{height:10px;background:#eaf0f7;border-radius:999px;overflow:hidden;margin:8px 0}
+.progress i{display:block;height:100%;background:var(--accent);transition:width .2s}
+.alertlist{margin:8px 0;padding-left:20px;line-height:1.7}
+.reportpre{white-space:pre-wrap;word-break:break-word;background:#fbfcfe;border:1px solid var(--line);border-radius:10px;padding:12px;font-size:13px;line-height:1.6;max-height:60vh;overflow:auto}
+.panel h3{font-size:16px;margin:16px 0 8px}
+label{font-size:14px;color:var(--muted)}

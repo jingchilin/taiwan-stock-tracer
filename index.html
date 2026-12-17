@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Taiwan Stock Tracer</title>
-<meta name="description" content="台股與 ETF 盤後分析：自選股、個人持股、個股分析、匯出匯入。資料僅存於本機瀏覽器。">
+<meta name="description" content="台股與 ETF 盤後分析：自選股、個人持股、個股分析、雙股對比、回測、持倉警示、自選選股、任務報告、匯出匯入。資料僅存於本機瀏覽器。">
 <meta name="theme-color" content="#0b2a4a">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon.svg">
@@ -23,12 +23,17 @@
   <button id="refreshBtn" class="btn primary" type="button">更新行情</button>
 </header>
 
-<p id="dataStatus" class="status" role="status">行情尚未載入。按「更新行情」抓取 FinMind 名稱表與自選／持股盤後資料。</p>
+<p id="dataStatus" class="status" role="status">名稱表自動載入中；價格需按「更新行情」逐檔抓取自選＋持股盤後價。</p>
 
 <nav class="tabs" aria-label="主要功能">
   <button type="button" data-tab="watch" class="tab active">自選股</button>
   <button type="button" data-tab="portfolio" class="tab">個人持股</button>
   <button type="button" data-tab="search" class="tab">個股分析</button>
+  <button type="button" data-tab="compare" class="tab">雙股對比</button>
+  <button type="button" data-tab="backtest" class="tab">回測試算</button>
+  <button type="button" data-tab="alerts" class="tab">持倉警示</button>
+  <button type="button" data-tab="screen" class="tab">自選選股</button>
+  <button type="button" data-tab="report" class="tab">任務報告</button>
   <button type="button" data-tab="data" class="tab">匯出／匯入</button>
 </nav>
 
@@ -85,6 +90,127 @@
     <div id="searchResult"></div>
   </section>
 
+  <!-- 雙股對比 -->
+  <section id="tab-compare" class="panel">
+    <form id="compareForm" class="gridform">
+      <div class="acwrap">
+        <input id="cmpInputA" type="text" autocomplete="off" placeholder="第一檔：代號或名稱，如 2330">
+        <ul id="cmpSuggestA" class="suggest" hidden></ul>
+      </div>
+      <div class="acwrap">
+        <input id="cmpInputB" type="text" autocomplete="off" placeholder="第二檔：代號或名稱，如 0050">
+        <ul id="cmpSuggestB" class="suggest" hidden></ul>
+      </div>
+      <button class="btn primary" type="submit">開始對比</button>
+    </form>
+    <p class="note">抓取兩檔各 6 個 FinMind 資料集（價格／本益比／法人／月營收／財報／分割），共約 12 個請求；當日已查過個股分析的檔會用快取。走勢為未含息價格正規化（起點=100）。</p>
+    <div id="compareResult"></div>
+  </section>
+
+  <!-- 策略回測／定期定額 -->
+  <section id="tab-backtest" class="panel">
+    <h2>均線策略回測</h2>
+    <form id="btForm" class="gridform">
+      <div class="acwrap">
+        <input id="btInput" type="text" autocomplete="off" placeholder="代號或名稱，如 2330">
+        <ul id="btSuggest" class="suggest" hidden></ul>
+      </div>
+      <label>短均線
+        <select id="btShort"><option>5</option><option>10</option><option>20</option></select>
+      </label>
+      <label>長均線
+        <select id="btLong"><option>10</option><option selected>20</option><option>60</option></select>
+      </label>
+      <label>手續費（買賣各，%）
+        <input id="btFee" type="number" step="0.0001" min="0" value="0.1425">
+      </label>
+      <label>證交稅（賣出，%）
+        <input id="btTax" type="number" step="0.01" min="0" placeholder="自動（股票0.3／ETF0.1）">
+      </label>
+      <button class="btn primary" type="submit">執行回測（約 2 年）</button>
+    </form>
+    <p class="note">黃金交叉買、死亡交叉賣，全額進出、可買零股；訊號於收盤後判定、次一交易日開盤成交（無未來函數）。ETF 證交稅 0.1%、一般股票 0.3%，執行時依名稱表產業別自動帶入稅率（可手動改）。期末市值未扣賣出成本。過去績效不代表未來。</p>
+    <div id="btResult"></div>
+    <h2>定期定額試算</h2>
+    <form id="dcaForm" class="gridform">
+      <div class="acwrap">
+        <input id="dcaInput" type="text" autocomplete="off" placeholder="代號或名稱，如 0050">
+        <ul id="dcaSuggest" class="suggest" hidden></ul>
+      </div>
+      <label>每月金額（元）
+        <input id="dcaMonthly" type="number" step="1000" min="1000" value="10000">
+      </label>
+      <label>期間
+        <select id="dcaYears"><option value="1">近 1 年</option><option value="3" selected>近 3 年</option><option value="5">近 5 年</option><option value="10">近 10 年</option></select>
+      </label>
+      <button class="btn primary" type="submit">執行試算</button>
+    </form>
+    <p class="note">每月第一個交易日收盤買入（扣手續費 0.1425%、可買零股）；現金股利於除息日領取並再投入（含息口徑，未含股票股利）。一次投入對照為總投入金額於第一次買入日全額買入。過去績效不代表未來。</p>
+    <div id="dcaResult"></div>
+  </section>
+
+  <!-- 持倉警示 -->
+  <section id="tab-alerts" class="panel">
+    <div class="row wrap gap">
+      <button id="alertsRun" class="btn primary" type="button">檢查持倉警示</button>
+      <button id="alertsCancel" class="btn" type="button" hidden>取消</button>
+    </div>
+    <p class="note">逐檔抓持股價格與股利（每檔約 2 個 FinMind 請求）。檢查項目：股價位於月線／季線下方、進場分數跳升（前次 &lt;50 且上升 &gt;20）或驟降（下降 &gt;20）、距近 60 日高點回撤 &gt;15%、單檔權重 &gt;20%、未來 30 天已公告除息（FinMind 僅有已公告資料，未公告者查不到）。<b>無背景推播，只在你開啟此分頁或按檢查時執行。</b></p>
+    <div id="alertsProgress"></div>
+    <div id="alertsResult"><p class="empty">尚未檢查。開啟此分頁會自動檢查一次。</p></div>
+  </section>
+
+  <!-- 自選選股 -->
+  <section id="tab-screen" class="panel">
+    <form id="screenForm">
+      <div class="row wrap gap">
+        <label>範圍
+          <select id="screenScope">
+            <option value="active">目前自選組合</option>
+            <option value="all">全部組合（去重）</option>
+          </select>
+        </label>
+        <label>均線排列
+          <select id="screenAlign">
+            <option value="">不限</option>
+            <option value="5-10-20" selected>多頭 5&gt;10&gt;20</option>
+            <option value="5-10-20-60">多頭 5&gt;10&gt;20&gt;60</option>
+          </select>
+        </label>
+        <label>RSI 下限 <input id="screenRsiMin" type="number" min="0" max="100" placeholder="不限" style="width:80px"></label>
+        <label>RSI 上限 <input id="screenRsiMax" type="number" min="0" max="100" placeholder="不限" style="width:80px"></label>
+        <label>分數門檻 <input id="screenScoreMin" type="number" min="0" max="100" placeholder="不限" style="width:80px"></label>
+      </div>
+      <div class="row wrap gap" style="margin-top:8px">
+        <label><input id="screenAbove" type="checkbox" checked> 股價站上月線</label>
+        <label><input id="screenVol" type="checkbox"> 量增（今日量 &gt; 5 日均量 1.5 倍）</label>
+        <label>排序
+          <select id="screenSort">
+            <option value="score">進場分數</option>
+            <option value="chgPct">漲跌幅</option>
+            <option value="rsi">RSI</option>
+          </select>
+        </label>
+        <button class="btn primary" type="submit">開始掃描</button>
+        <button id="screenCancel" class="btn" type="button" hidden>取消</button>
+      </div>
+    </form>
+    <p class="note">逐檔抓取範圍內股票價格（每檔 1 個 FinMind 請求，當日分析快取可重用）。全市場篩選受 FinMind 免費額度限制，此功能僅掃描你的自選範圍。點結果列進入個股分析。</p>
+    <div id="screenProgress"></div>
+    <div id="screenResult"></div>
+  </section>
+
+  <!-- 任務報告 -->
+  <section id="tab-report" class="panel">
+    <div class="row wrap gap">
+      <button id="reportGen" class="btn primary" type="button">產生今日報告</button>
+      <button id="reportCopy" class="btn" type="button">複製 Markdown</button>
+      <button id="reportDownload" class="btn" type="button">下載 .md</button>
+    </div>
+    <p class="note">依目前已抓到的行情／分數／警示資料產生，不會另外抓取。資料不足時報告會明說，請先「更新行情」並執行持倉警示檢查。</p>
+    <pre id="reportPreview" class="reportpre">尚未產生報告。</pre>
+  </section>
+
   <!-- 匯出匯入 -->
   <section id="tab-data" class="panel">
     <h2>匯出</h2>
@@ -112,7 +238,7 @@
 </main>
 
 <footer>
-  <p>Taiwan Stock Tracer v0.2.0・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
+  <p>Taiwan Stock Tracer v0.3.0・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
 </footer>
 
 <script src="app.js"></script>
