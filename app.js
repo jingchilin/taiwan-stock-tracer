@@ -1,5 +1,5 @@
 "use strict";
-/* Taiwan Stock Tracer v0.3.0 — 純前端，個人資料只存 localStorage。
+/* Taiwan Stock Tracer v0.4.0 — 純前端，個人資料只存 localStorage。
    純函式（匯出/匯入/分數）與 DOM 分離，方便 node 測試 round-trip。 */
 
 /* ================= 純函式區（可被 node require 測試） ================= */
@@ -731,6 +731,207 @@ function adjustForSplits(rows, splits, cashDivs) {
   return { rows: adjRows, divs: adjDivs, applied: applied };
 }
 
+/* ---------- v0.4.0 產業/主力/籌碼純函式 ---------- */
+/* TaiwanStockInfo 同一檔常出現兩列：一列細產業（如半導體業）、一列彙總類別
+   （電子工業/所有證券/Index 等，2026-12-18 實測 4,417 列、3,205 檔、1,084 檔重複）。
+   建表時優先細產業，彙總類別只在無其他分類時才用；ETF 類別一律正規化為 "ETF"。 */
+var AGGREGATE_INDUSTRIES = ["電子工業", "所有證券", "Index", "存託憑證", "創新板股票", "ETN", "其他"];
+function normalizeIndustry(cat) {
+  var c = String(cat || "").trim();
+  if (!c) return "";
+  if (/ETF|指數股票型基金/.test(c)) return "ETF";
+  return c;
+}
+function industryRank(cat) {
+  var c = normalizeIndustry(cat);
+  if (!c) return 0;
+  if (c === "ETF") return 2;
+  return AGGREGATE_INDUSTRIES.indexOf(c) >= 0 ? 1 : 3;
+}
+function buildSecuritiesMap(rows) {
+  var map = {};
+  (rows || []).forEach(function (r) {
+    var code = normalizeCode(r.stock_id);
+    if (!code) return;
+    var entry = {
+      name: r.stock_name || "",
+      market: r.type === "tpex" ? "上櫃" : r.type === "twse" ? "上市" : (r.type || ""),
+      industry: normalizeIndustry(r.industry_category)
+    };
+    var old = map[code];
+    if (!old || industryRank(entry.industry) > industryRank(old.industry)) map[code] = entry;
+    else if (!old.name && entry.name) old.name = entry.name;
+  });
+  return map;
+}
+/* 防洗掉：新表為空沿用舊表；新表某檔產業為空保留舊產業；舊表有、新表缺的檔保留。 */
+function mergeSecurities(oldMap, newMap) {
+  oldMap = oldMap || {}; newMap = newMap || {};
+  if (!Object.keys(newMap).length) return { map: oldMap, keptOld: true };
+  var out = {};
+  Object.keys(oldMap).forEach(function (k) { out[k] = oldMap[k]; });
+  Object.keys(newMap).forEach(function (k) {
+    var n = newMap[k], o = oldMap[k];
+    out[k] = {
+      name: n.name || (o ? o.name : ""),
+      market: n.market || (o ? o.market : ""),
+      industry: n.industry || (o ? o.industry : "")
+    };
+  });
+  return { map: out, keptOld: false };
+}
+function median(values) {
+  var v = (values || []).filter(function (x) { return x != null && isFinite(x); })
+    .slice().sort(function (a, b) { return a - b; });
+  if (!v.length) return null;
+  var m = Math.floor(v.length / 2);
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+}
+function isEtfEntry(entry, code) {
+  return (entry && entry.industry === "ETF") || /^00/.test(String(code || ""));
+}
+function industryPeers(securities, code) {
+  var self = securities[code];
+  if (!self || !self.industry || self.industry === "ETF") return [];
+  return Object.keys(securities).filter(function (c) {
+    return c !== code && securities[c].industry === self.industry && !isEtfEntry(securities[c], c);
+  }).sort();
+}
+/* ETF 類型依名稱推定（寫明依據，非官方分類） */
+function etfType(name, code) {
+  var n = String(name || "");
+  if (/正2|反1|槓桿|反向/.test(n)) return { type: "槓桿／反向", basis: "名稱含正2／反1／槓桿／反向" };
+  if (/債/.test(n)) return { type: "債券型", basis: "名稱含「債」" };
+  if (/^主動/.test(n) || /A$/.test(String(code || ""))) return { type: "主動式", basis: "名稱以「主動」開頭或代號以 A 結尾" };
+  if (/高股息|高息|優息|股息/.test(n)) return { type: "高股息", basis: "名稱含高股息／高息／優息" };
+  if (/美國|全球|世界|標普|那斯達克|納斯達克|海外|日本|印度|越南|中國|大陸|歐洲/.test(n))
+    return { type: "海外型", basis: "名稱含海外市場關鍵字" };
+  if (/科技|半導體|AI|電子|晶片|5G|電動車|生技|醫療|金融|銀行|綠能|ESG|永續|公司治理/.test(n))
+    return { type: "主題／產業型", basis: "名稱含主題或產業關鍵字" };
+  return { type: "市值型／其他", basis: "名稱無上述關鍵字，歸入市值型／其他" };
+}
+function sameTypeEtfs(securities, code) {
+  var self = securities[code];
+  if (!self) return [];
+  var t = etfType(self.name, code).type;
+  return Object.keys(securities).filter(function (c) {
+    return c !== code && isEtfEntry(securities[c], c) &&
+      etfType(securities[c].name, c).type === t;
+  }).sort();
+}
+/* 成分股權重依產業彙總（holdings=[{code,weight}]）；查無分類歸「未分類」不捏造。 */
+function aggregateIndustryWeights(holdings, securities) {
+  var by = {}, total = 0;
+  (holdings || []).forEach(function (h) {
+    var w = Number(h.weight);
+    if (!isFinite(w)) return;
+    var ind = securities[h.code] && securities[h.code].industry
+      ? securities[h.code].industry : "未分類";
+    by[ind] = (by[ind] || 0) + w; total += w;
+  });
+  return {
+    total: total,
+    rows: Object.keys(by).map(function (k) { return { industry: k, weight: by[k] }; })
+      .sort(function (a, b) { return b.weight - a.weight; })
+  };
+}
+function marginSummary(rows) {
+  var r = (rows || []).slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; });
+  if (!r.length) return null;
+  var last = r[r.length - 1], prev20 = r[Math.max(0, r.length - 21)];
+  var bal = Number(last.MarginPurchaseTodayBalance), lim = Number(last.MarginPurchaseLimit);
+  var shortBal = Number(last.ShortSaleTodayBalance);
+  var prevBal = Number(prev20.MarginPurchaseTodayBalance);
+  return {
+    date: last.date, marginBalanceLots: bal, marginLimitLots: lim,
+    marginUsagePct: lim > 0 ? bal / lim * 100 : null,
+    marginChange20Lots: bal - prevBal,
+    marginChange20Pct: prevBal > 0 ? (bal - prevBal) / prevBal * 100 : null,
+    shortBalanceLots: shortBal,
+    shortMarginRatioPct: bal > 0 ? shortBal / bal * 100 : null,
+    series: r.map(function (x) {
+      return { date: x.date, margin: Number(x.MarginPurchaseTodayBalance),
+        short: Number(x.ShortSaleTodayBalance) };
+    })
+  };
+}
+function shareholdingSummary(rows) {
+  var r = (rows || []).slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; });
+  if (!r.length) return null;
+  var last = r[r.length - 1], prev20 = r[Math.max(0, r.length - 21)];
+  return {
+    date: last.date,
+    foreignRatioPct: Number(last.ForeignInvestmentSharesRatio),
+    foreignChange20Pp: Number(last.ForeignInvestmentSharesRatio) -
+      Number(prev20.ForeignInvestmentSharesRatio),
+    series: r.map(function (x) {
+      return { date: x.date, ratio: Number(x.ForeignInvestmentSharesRatio) };
+    })
+  };
+}
+/* 主力動能透明規則判讀：法人20日淨買超方向、連買連賣、融資增減與股價方向。
+   回傳 label 與逐條依據；缺資料的項目不計分並註明。 */
+function momentumJudge(input) {
+  input = input || {};
+  var score = 0, used = 0, reasons = [];
+  if (input.instNet20Lots != null && isFinite(input.instNet20Lots)) {
+    used++;
+    if (input.instNet20Lots > 0) { score++; reasons.push("法人近20日合計買超 " + Math.round(input.instNet20Lots) + " 張（+1）"); }
+    else if (input.instNet20Lots < 0) { score--; reasons.push("法人近20日合計賣超 " + Math.round(-input.instNet20Lots) + " 張（-1）"); }
+    else reasons.push("法人近20日合計約持平（0）");
+  }
+  if (input.instStreak) {
+    used++;
+    if (input.instStreak >= 3) { score++; reasons.push("法人連買 " + input.instStreak + " 日（+1）"); }
+    else if (input.instStreak <= -3) { score--; reasons.push("法人連賣 " + (-input.instStreak) + " 日（-1）"); }
+    else reasons.push("法人連買連賣未達 3 日（0）");
+  }
+  if (input.marginChange20Pct != null && isFinite(input.marginChange20Pct) &&
+      input.priceChange20Pct != null && isFinite(input.priceChange20Pct)) {
+    used++;
+    var m = input.marginChange20Pct, p = input.priceChange20Pct;
+    if (p > 0 && m <= 0) { score++; reasons.push("近20日股價上漲且融資未增，籌碼較乾淨（+1）"); }
+    else if (p > 0 && m > 20) { score--; reasons.push("近20日股價上漲但融資增逾20%，追價籌碼偏重（-1）"); }
+    else if (p < 0 && m > 0) { score--; reasons.push("近20日股價下跌且融資增加，套牢風險上升（-1）"); }
+    else if (p < 0 && m < -10) { score++; reasons.push("近20日股價下跌且融資明顯退場，賣壓宣洩（+1）"); }
+    else reasons.push("融資與股價近20日變化未觸發規則（0）");
+  }
+  return {
+    score: score, used: used, reasons: reasons,
+    label: !used ? "無資料" : score >= 2 ? "動能偏多" : score <= -2 ? "動能偏弱" : "動能中性"
+  };
+}
+/* 籌碼風險清單：逐項規則，缺資料標無資料不整頁空白。 */
+function chipRiskItems(input) {
+  input = input || {};
+  var items = [];
+  function add(name, level, detail) { items.push({ name: name, level: level, detail: detail }); }
+  if (input.marginUsagePct == null || !isFinite(input.marginUsagePct))
+    add("融資使用率", "無資料", "FinMind 查無融資資料（ETF 無融資）");
+  else add("融資使用率", input.marginUsagePct >= 30 ? "偏高" : input.marginUsagePct >= 15 ? "中" : "低",
+    "融資餘額占限額 " + input.marginUsagePct.toFixed(1) + "%（規則：≥30% 偏高、15–30% 中、<15% 低）");
+  if (input.marginChange20Pct == null || !isFinite(input.marginChange20Pct))
+    add("融資20日變化", "無資料", "無融資餘額序列可比較");
+  else add("融資20日變化", input.marginChange20Pct > 20 ? "偏高" : input.marginChange20Pct > 0 ? "中" : "低",
+    "近20日融資餘額變化 " + (input.marginChange20Pct >= 0 ? "+" : "") +
+    input.marginChange20Pct.toFixed(1) + "%（規則：增逾20% 偏高）");
+  if (input.shortMarginRatioPct == null || !isFinite(input.shortMarginRatioPct))
+    add("券資比", "無資料", "無融券或融資餘額");
+  else add("券資比", input.shortMarginRatioPct >= 30 ? "偏高" : input.shortMarginRatioPct >= 10 ? "中" : "低",
+    "融券餘額占融資餘額 " + input.shortMarginRatioPct.toFixed(1) + "%（規則：≥30% 偏高；券資比高亦可能代表軋空燃料，方向需配合股價）");
+  if (input.foreignRatioPct == null || !isFinite(input.foreignRatioPct))
+    add("外資持股比率", "無資料", "FinMind 查無外資持股資料");
+  else add("外資持股比率", input.foreignRatioPct >= 50 ? "集中" : input.foreignRatioPct >= 25 ? "中" : "分散",
+    "外資持股 " + input.foreignRatioPct.toFixed(2) + "%，近20日變化 " +
+    (input.foreignChange20Pp >= 0 ? "+" : "") + Number(input.foreignChange20Pp || 0).toFixed(2) +
+    " 個百分點（比率高代表外資動向影響大，非直接風險）");
+  add("千張大戶／股權分散", "無資料",
+    "FinMind TaiwanStockHoldingSharesPer 為付費會員限定（2026-12-18 實測回 400），免費版查不到，不以其他數字冒充");
+  add("券商分點主力", "無資料",
+    "FinMind TaiwanStockBrokerDailyConcentration 為付費會員限定（2026-12-18 實測回 400），免費版查不到");
+  return items;
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     emptyState: emptyState, validateState: validateState,
@@ -744,7 +945,11 @@ if (typeof module !== "undefined" && module.exports) {
     backtestScore: backtestScore, dividendAdjustedReturn: dividendAdjustedReturn,
     maxDrawdown: maxDrawdown, annualizedVol: annualizedVol, compareSeries: compareSeries,
     maStrategyBacktest: maStrategyBacktest, dcaSim: dcaSim, holdingAlerts: holdingAlerts,
-    screenStock: screenStock, buildReport: buildReport, adjustForSplits: adjustForSplits
+    screenStock: screenStock, buildReport: buildReport, adjustForSplits: adjustForSplits,
+    buildSecuritiesMap: buildSecuritiesMap, mergeSecurities: mergeSecurities, median: median,
+    industryPeers: industryPeers, etfType: etfType, sameTypeEtfs: sameTypeEtfs,
+    aggregateIndustryWeights: aggregateIndustryWeights, marginSummary: marginSummary,
+    shareholdingSummary: shareholdingSummary, momentumJudge: momentumJudge, chipRiskItems: chipRiskItems
   };
 }
 
@@ -759,6 +964,7 @@ if (typeof document !== "undefined") (function () {
   delete prices.__meta;
   var scoreCache = {}; // code -> scoreObj|null|'loading'
   var secFetchedDate = null;
+  var secStaleNote = null; // 名稱表/產業分類抓取失敗時沿用舊快取的提示（防洗掉）
   var securities = loadSecurities(); // code -> {name, market, industry}
   var editingCode = null;
 
@@ -835,20 +1041,19 @@ if (typeof document !== "undefined") (function () {
   var FINMIND = "https://api.finmindtrade.com/api/v4/data";
   function fetchSecurities() {
     return fetchJSON(FINMIND + "?dataset=TaiwanStockInfo").then(function (j) {
-      var map = {};
-      (j.data || []).forEach(function (r) {
-        var code = normalizeCode(r.stock_id);
-        if (!code || map[code]) return;
-        map[code] = {
-          name: r.stock_name || "",
-          market: r.type === "tpex" ? "上櫃" : r.type === "twse" ? "上市" : (r.type || ""),
-          industry: r.industry_category || ""
-        };
-      });
-      if (Object.keys(map).length) {
-        securities = map; secFetchedDate = todayStr(); saveSecurities();
-      }
-      return map;
+      if (j.status && j.status !== 200) throw new Error(finmindError(j.status, j.msg));
+      var map = buildSecuritiesMap(j.data || []);
+      if (!Object.keys(map).length)
+        throw new Error("FinMind 名稱表回空資料");
+      // 防洗掉：與舊表合併，新表產業為空保留舊分類、舊表獨有檔保留
+      securities = mergeSecurities(securities, map).map;
+      secFetchedDate = todayStr(); secStaleNote = null; saveSecurities();
+      return securities;
+    }).catch(function (e) {
+      // 抓取失敗絕不清空既有名稱/產業分類，沿用舊快取並標明日期
+      secStaleNote = "名稱表／產業分類沿用舊資料（" + (secFetchedDate || "日期不明") +
+        "），本次抓取失敗：" + e.message;
+      throw e;
     });
   }
   function fetchHistory(code) {
@@ -1261,10 +1466,13 @@ if (typeof document !== "undefined") (function () {
     revenue:  { ds: "TaiwanStockMonthRevenue", days: 800 },
     fin:      { ds: "TaiwanStockFinancialStatements", days: 1100 },
     per:      { ds: "TaiwanStockPER", days: 400 },
-    dividend: { ds: "TaiwanStockDividend", days: 900 }
+    dividend: { ds: "TaiwanStockDividend", days: 900 },
+    margin:   { ds: "TaiwanStockMarginPurchaseShortSale", days: 90 },
+    shareholding: { ds: "TaiwanStockShareholding", days: 90 }
   };
   function openAnalysis(code) {
-    analysis = { code: code, sub: "overview", data: {}, errors: {}, loading: {}, newsDate: null };
+    analysis = { code: code, sub: "overview", data: {}, errors: {}, loading: {}, newsDate: null,
+      peers: {}, peerFetch: null };
     switchTab("search");
     renderAnalysisShell();
     var cached = loadAnalysisCache(code);
@@ -1272,6 +1480,10 @@ if (typeof document !== "undefined") (function () {
       analysis.data = cached;
       analysis.fromCache = true;
       renderAnalysisBody();
+      // 舊版快取可能缺新 dataset（margin/shareholding），只補抓缺的
+      Object.keys(DATASETS).forEach(function (key) {
+        if (!analysis.data[key]) loadDataset(key);
+      });
       return;
     }
     Object.keys(DATASETS).forEach(function (key) { loadDataset(key); });
@@ -1361,14 +1573,20 @@ if (typeof document !== "undefined") (function () {
   }
   function srcNote(text) { return '<p class="note">' + text + "</p>"; }
 
-  var SUBS = [["overview", "總覽"], ["kline", "K線工作台"], ["inst", "法人動向"],
-    ["fund", "基本面"], ["value", "財報估值"], ["ai", "AI研判"], ["news", "相關新聞"]];
+  var SUBS = [["overview", "總覽"], ["kline", "K線工作台"], ["momentum", "主力動能"],
+    ["inst", "法人動向"], ["chain", "產業星鏈"], ["indcompare", "產業比較"],
+    ["fund", "基本面"], ["value", "財報估值"], ["chip", "籌碼風險"],
+    ["ai", "AI研判"], ["news", "相關新聞"]];
   function renderAnalysisShell() {
     var el = $("searchResult"), code = analysis.code;
     el.innerHTML =
       '<div class="analysis-head"><span class="name">' + esc(code) + " " + esc(nameOf(code)) + "</span>" +
       '<span class="meta">' + esc(securities[code] ? securities[code].market : "") +
-      "・盤後資料（FinMind）" + (analysis.fromCache ? "・今日快取 " + todayStr() : "") + "</span>" +
+      (securities[code] && securities[code].industry
+        ? "・" + esc(securities[code].industry) : "・產業分類無資料") +
+      "・盤後資料（FinMind）" + (analysis.fromCache ? "・今日快取 " + todayStr() : "") +
+      (secFetchedDate ? "・產業分類資料 " + esc(secFetchedDate) : "") +
+      (secStaleNote ? "・" + esc(secStaleNote) : "") + "</span>" +
       '<button class="btn small" id="analysisAddWatch">加入目前自選組合</button></div>' +
       '<nav class="subtabs">' + SUBS.map(function (s) {
         return '<button type="button" class="subtab' + (analysis.sub === s[0] ? " active" : "") +
@@ -1392,8 +1610,10 @@ if (typeof document !== "undefined") (function () {
     var body = $("analysisBody");
     if (!body || !analysis.code) return;
     redrawFns = [];
-    var fn = { overview: renderOverview, kline: renderKline, inst: renderInst,
-      fund: renderFund, value: renderValue, ai: renderAI, news: renderNews }[analysis.sub];
+    var fn = { overview: renderOverview, kline: renderKline, momentum: renderMomentum,
+      inst: renderInst, chain: renderChain, indcompare: renderIndCompare,
+      fund: renderFund, value: renderValue, chip: renderChip,
+      ai: renderAI, news: renderNews }[analysis.sub];
     fn(body);
     bindRetry(body);
     redrawFns.forEach(function (f) { f(); });
@@ -1744,6 +1964,283 @@ if (typeof document !== "undefined") (function () {
       { height: 160, labels: [perRows[0].date, last.date] });
   }
 
+  /* ---- v0.4.0 產業星鏈／產業比較／主力動能／籌碼風險 ---- */
+  function peerCandidates() {
+    // 回傳 {kind:'stock'|'etf', label, codes:[同產業/同類型代號], basis}
+    var code = analysis.code, sec = securities[code];
+    if (isEtf(code)) {
+      var t = etfType(sec ? sec.name : nameOf(code), code);
+      return { kind: "etf", label: t.type, basis: t.basis, codes: sameTypeEtfs(securities, code) };
+    }
+    return { kind: "stock", label: sec ? sec.industry : "", basis: "FinMind TaiwanStockInfo industry_category",
+      codes: industryPeers(securities, code) };
+  }
+  function prioritizedPeers(codes, limit) {
+    var watch = {};
+    state.groups.forEach(function (g) { g.items.forEach(function (c) { watch[c] = 1; }); });
+    state.portfolio.forEach(function (p) { watch[p.code] = 1; });
+    var first = codes.filter(function (c) { return watch[c]; });
+    var rest = codes.filter(function (c) { return !watch[c]; });
+    return first.concat(rest).slice(0, limit);
+  }
+  function fetchPeers(codes, withValuation) {
+    if (analysis.peerFetch && analysis.peerFetch.running) return;
+    var code = analysis.code;
+    var todo = codes.filter(function (c) {
+      var p = analysis.peers[c];
+      return !p || (withValuation && p.per === undefined);
+    });
+    analysis.peerFetch = { running: true, done: 0, total: todo.length, cancel: false };
+    renderAnalysisBody();
+    var chain = Promise.resolve();
+    todo.forEach(function (c) {
+      chain = chain.then(function () {
+        if (analysis.code !== code || analysis.peerFetch.cancel) return;
+        var entry = analysis.peers[c] || {};
+        return fetchDataset("TaiwanStockPrice", c, daysAgo(45)).then(function (rows) {
+          var r = rowsFromPrice(rows), last = r[r.length - 1];
+          if (last) {
+            entry.close = last.close; entry.date = last.date;
+            entry.volumeLots = Math.round(last.volume / 1000);
+            entry.changePct = last.spread != null && last.close - last.spread > 0
+              ? last.spread / (last.close - last.spread) * 100 : null;
+          }
+        }).catch(function (e) { entry.error = e.message; })
+        .then(function () {
+          if (!withValuation || analysis.peerFetch.cancel) return;
+          return fetchDataset("TaiwanStockPER", c, daysAgo(60)).then(function (rows) {
+            var r = rows.slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; });
+            var last = r[r.length - 1];
+            entry.per = last && Number(last.PER) > 0 ? Number(last.PER) : null;
+            entry.yieldPct = last ? Number(last.dividend_yield) : null;
+            entry.perDate = last ? last.date : null;
+          }).catch(function () { entry.per = null; entry.yieldPct = null; });
+        }).then(function () {
+          if (!withValuation || isEtf(c) || analysis.peerFetch.cancel) return;
+          return fetchDataset("TaiwanStockMonthRevenue", c, daysAgo(800)).then(function (rows) {
+            var rev = revenueSeries(rows, 13);
+            entry.revYoy = rev.length ? rev[rev.length - 1].yoy : null;
+          }).catch(function () { entry.revYoy = null; });
+        }).then(function () {
+          analysis.peers[c] = entry;
+          analysis.peerFetch.done++;
+          var el = $("peerProgress");
+          if (el) el.textContent = "抓取中 " + analysis.peerFetch.done + "/" + analysis.peerFetch.total +
+            " 檔（逐檔請求 FinMind，免費額度有限）…";
+        });
+      });
+    });
+    chain.then(function () {
+      if (analysis.code !== code) return;
+      analysis.peerFetch.running = false;
+      renderAnalysisBody();
+    });
+  }
+  function peerFetchControls(codes, limit, withValuation, label) {
+    var pf = analysis.peerFetch;
+    if (pf && pf.running)
+      return '<p class="note" id="peerProgress">抓取中 ' + pf.done + "/" + pf.total + " 檔…</p>" +
+        '<div class="actions"><button class="btn small" id="peerCancel">取消抓取</button></div>';
+    return '<div class="actions"><button class="btn small" id="peerFetch">' + esc(label) +
+      "（最多 " + limit + " 檔，優先自選／持股內的同類，其餘依代號排序；每檔 " +
+      (withValuation ? "2–3" : "1") + " 個 FinMind 請求）</button></div>";
+  }
+  function bindPeerControls(codes, limit, withValuation) {
+    var b = $("peerFetch"), c = $("peerCancel");
+    if (b) b.addEventListener("click", function () {
+      fetchPeers(prioritizedPeers(codes, limit), withValuation);
+    });
+    if (c) c.addEventListener("click", function () {
+      if (analysis.peerFetch) analysis.peerFetch.cancel = true;
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-peer]"), function (row) {
+      row.addEventListener("click", function () { openAnalysis(row.getAttribute("data-peer")); });
+    });
+  }
+  function peerTable(codes) {
+    var fetched = codes.filter(function (c) { return analysis.peers[c] && analysis.peers[c].close != null; });
+    if (!fetched.length) return "";
+    var rows = fetched.map(function (c) { return { code: c, p: analysis.peers[c] }; })
+      .sort(function (a, b) { return (b.p.changePct || -999) - (a.p.changePct || -999); });
+    return '<div class="tablewrap"><table class="tbl"><thead><tr><th>排名</th><th>股票</th>' +
+      "<th>收盤</th><th>漲跌幅</th><th>成交量（張）</th><th>資料日</th></tr></thead><tbody>" +
+      rows.map(function (r, i) {
+        return '<tr data-peer="' + esc(r.code) + '" style="cursor:pointer"><td>' + (i + 1) + "</td><td>" +
+          esc(r.code) + " " + esc(nameOf(r.code)) + "</td><td>" + fmt(r.p.close) + "</td><td>" +
+          (r.p.changePct == null ? "無資料" : '<span class="' + (r.p.changePct >= 0 ? "up" : "down") + '">' +
+            (r.p.changePct >= 0 ? "+" : "") + r.p.changePct.toFixed(2) + "%</span>") +
+          "</td><td>" + fmt(r.p.volumeLots, 0) + "</td><td>" + esc(r.p.date || "") + "</td></tr>";
+      }).join("") + "</tbody></table></div>" +
+      '<p class="note">已抓 ' + fetched.length + " 檔（點列可進該檔個股分析）；未抓的同類檔不列入排名，不代表全產業排名。</p>";
+  }
+  function renderChain(body) {
+    var code = analysis.code, sec = securities[code], cand = peerCandidates();
+    var html = "";
+    if (cand.kind === "etf") {
+      html += "<h3>產業星鏈（ETF）</h3>" +
+        '<p class="note">ETF 成分股產業分布：FinMind 的 ETF 成分股資料集 TaiwanStockActiveETFHolding ' +
+        "為付費會員限定（2026-12-18 實測免費版回 HTTP 400），一般 ETF 亦無免費成分股資料集，" +
+        "因此無法顯示前十大成分股權重與產業分布，不以推測權重冒充。</p>" +
+        "<p>改顯示同類型 ETF：本檔類型「<b>" + esc(cand.label) + "</b>」（分類依據：" + esc(cand.basis) +
+        "，名稱推定、非官方分類），同類型共 " + cand.codes.length + " 檔。</p>";
+    } else if (!cand.label) {
+      body.innerHTML = '<p class="empty">無資料：名稱表查無本檔產業分類（' +
+        (secFetchedDate ? "分類資料 " + esc(secFetchedDate) : "名稱表尚未載入") +
+        "）。按右上「更新行情」重抓名稱表；抓取失敗時會沿用舊分類並標明日期，不會清空。</p>";
+      return;
+    } else {
+      html += "<h3>產業星鏈：" + esc(cand.label) + "</h3>" +
+        "<p>同產業共 " + cand.codes.length + " 檔（不含本檔）。清單（代號＋名稱，依代號排序，前 60 檔）：" +
+        cand.codes.slice(0, 60).map(function (c) { return esc(c) + " " + esc(nameOf(c)); }).join("、") +
+        (cand.codes.length > 60 ? "…等共 " + cand.codes.length + " 檔" : "") + "。</p>";
+    }
+    html += peerFetchControls(cand.codes, 30, false,
+      cand.kind === "etf" ? "抓取同類型 ETF 行情比較漲跌" : "抓取同產業行情比較漲跌");
+    html += peerTable(cand.codes);
+    html += srcNote("產業分類來源：FinMind TaiwanStockInfo industry_category（細產業優先於「電子工業」等彙總類別）" +
+      (secFetchedDate ? "，分類資料 " + esc(secFetchedDate) : "") +
+      (secStaleNote ? "；" + esc(secStaleNote) : "") +
+      "。行情逐檔抓 FinMind TaiwanStockPrice，受免費額度限制只抓上限內樣本並標明檔數。");
+    body.innerHTML = html;
+    bindPeerControls(cand.codes, 30, false);
+  }
+  function selfMetrics() {
+    var rows = priceRows(), last = rows[rows.length - 1];
+    var perRows = (analysis.data.per || []).slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; });
+    var perLast = perRows[perRows.length - 1];
+    var rev = analysis.data.revenue ? revenueSeries(analysis.data.revenue, 13) : [];
+    return {
+      changePct: last && last.spread != null && last.close - last.spread > 0
+        ? last.spread / (last.close - last.spread) * 100 : null,
+      per: perLast && Number(perLast.PER) > 0 ? Number(perLast.PER) : null,
+      yieldPct: perLast ? Number(perLast.dividend_yield) : null,
+      revYoy: rev.length ? rev[rev.length - 1].yoy : null
+    };
+  }
+  function renderIndCompare(body) {
+    var cand = peerCandidates(), self = selfMetrics();
+    var fetched = cand.codes.filter(function (c) { return analysis.peers[c]; });
+    var med = {
+      changePct: median(fetched.map(function (c) { return analysis.peers[c].changePct; })),
+      per: median(fetched.map(function (c) { return analysis.peers[c].per; })),
+      yieldPct: median(fetched.map(function (c) { return analysis.peers[c].yieldPct; })),
+      revYoy: median(fetched.map(function (c) { return analysis.peers[c].revYoy; }))
+    };
+    function cell(v, suffix, digits) {
+      return v == null || !isFinite(v) ? "無資料" : fmt(v, digits == null ? 2 : digits) + (suffix || "");
+    }
+    var title = cand.kind === "etf" ? "同類型 ETF 比較（" + cand.label + "）" : "產業比較（" + cand.label + "）";
+    var html = "<h3>" + esc(title) + "</h3>";
+    if (cand.kind === "etf")
+      html += '<p class="note">ETF 無單一產業分類，改與同類型 ETF 比較（分類依據：' + esc(cand.basis) +
+        "，名稱推定）。規模／淨值資料集 FinMind 免費版查不到，規模欄無資料。</p>";
+    html += peerFetchControls(cand.codes, 15, true, "抓取同類估值樣本（漲跌／PER／殖利率" +
+      (cand.kind === "etf" ? "" : "／營收年增") + "）");
+    html += '<div class="tablewrap"><table class="tbl"><thead><tr><th>指標</th><th>本檔</th>' +
+      "<th>同類中位數（已抓樣本）</th></tr></thead><tbody>" +
+      "<tr><td>漲跌幅</td><td>" + cell(self.changePct, "%") + "</td><td>" + cell(med.changePct, "%") + "</td></tr>" +
+      "<tr><td>本益比 PER</td><td>" + cell(self.per) + "</td><td>" + cell(med.per) + "</td></tr>" +
+      "<tr><td>殖利率</td><td>" + cell(self.yieldPct, "%") + "</td><td>" + cell(med.yieldPct, "%") + "</td></tr>" +
+      (cand.kind === "etf"
+        ? "<tr><td>規模</td><td>無資料</td><td>無資料</td></tr>"
+        : "<tr><td>月營收年增率</td><td>" + cell(self.revYoy, "%", 1) + "</td><td>" + cell(med.revYoy, "%", 1) + "</td></tr>") +
+      "</tbody></table></div>" +
+      '<p class="note">中位數樣本：已抓 ' + fetched.length + " / 同類共 " + cand.codes.length +
+      " 檔（上限 15 檔，優先自選／持股內同類、其餘依代號排序），是樣本中位數、不是全產業中位數；" +
+      "個別指標缺資料者不計入該指標中位數。PER／殖利率為 FinMind TaiwanStockPER（ETF 多無此資料，顯示無資料）。</p>" +
+      srcNote("產業分類來源：FinMind TaiwanStockInfo" + (secFetchedDate ? "（" + esc(secFetchedDate) + "）" : "") +
+        (secStaleNote ? "；" + esc(secStaleNote) : "") + "。");
+    body.innerHTML = html;
+    bindPeerControls(cand.codes, 15, true);
+  }
+  function renderMomentum(body) {
+    var st = panelState(["inst", "margin", "price"]);
+    if (st) { body.innerHTML = st; return; }
+    var inst = analysis.data.inst ? institutionalSummary(analysis.data.inst) : null;
+    var inst20 = inst ? inst.days.slice(-20) : [];
+    var instNet = inst20.length ? inst20.reduce(function (a, d) { return a + d.total; }, 0) / 1000 : null;
+    var mg = analysis.data.margin ? marginSummary(analysis.data.margin) : null;
+    var rows = priceRows();
+    var priceChg20 = rows.length > 20
+      ? (rows[rows.length - 1].close / rows[rows.length - 21].close - 1) * 100 : null;
+    var judge = momentumJudge({
+      instNet20Lots: instNet,
+      instStreak: inst ? inst.streaks.total : 0,
+      marginChange20Pct: mg ? mg.marginChange20Pct : null,
+      priceChange20Pct: priceChg20
+    });
+    var html = "<h3>主力動能</h3>" +
+      '<div class="summary">' +
+      '<div class="box"><span>規則判讀</span><b>' + esc(judge.label) + "</b><span>計分 " +
+      judge.score + "（" + judge.used + " 項規則）</span></div>" +
+      '<div class="box"><span>法人近20日淨買超</span><b>' +
+      (instNet == null ? "無資料" : fmt(Math.round(instNet), 0) + " 張") + "</b></div>" +
+      '<div class="box"><span>融資餘額</span><b>' +
+      (mg ? fmt(mg.marginBalanceLots, 0) + " 張" : "無資料") + "</b>" +
+      (mg ? "<span>" + esc(mg.date) + "・使用率 " +
+        (mg.marginUsagePct == null ? "無資料" : mg.marginUsagePct.toFixed(1) + "%") + "</span>" : "") + "</div>" +
+      '<div class="box"><span>融券餘額</span><b>' +
+      (mg ? fmt(mg.shortBalanceLots, 0) + " 張" : "無資料") + "</b></div></div>";
+    if (analysis.errors.margin) html += '<p class="note">融資融券載入失敗：' + esc(analysis.errors.margin) +
+      ' <button class="btn small" data-retry="margin">重試</button></p>';
+    else if (!mg) html += '<p class="empty">融資融券：無資料（ETF 無融資融券，或 FinMind 未收錄）。</p>';
+    if (mg && mg.series.length > 1)
+      html += '<canvas class="chart" id="marginChart"></canvas>' +
+        legend([["融資餘額（張）", "#c2410c"], ["融券餘額（張）", "#0e6ba8"]]);
+    html += "<p><b>判讀依據（透明規則，每項 +1／0／-1）：</b></p><ul>" +
+      (judge.reasons.length ? judge.reasons.map(function (r) { return "<li>" + esc(r) + "</li>"; }).join("")
+        : "<li>無資料，無法判讀</li>") + "</ul>" +
+      srcNote("券商分點主力資料 FinMind TaiwanStockBrokerDailyConcentration 為付費會員限定" +
+        "（2026-12-18 實測免費版回 HTTP 400），本頁以三大法人＋融資融券為代理並標明。" +
+        "來源：FinMind 法人買賣超／TaiwanStockMarginPurchaseShortSale（單位：張）。判讀為規則模型，非買賣建議。");
+    body.innerHTML = html;
+    if (mg && mg.series.length > 1)
+      drawLineChart($("marginChart"), [
+        { data: mg.series.map(function (x) { return x.margin; }), color: "#c2410c" },
+        { data: mg.series.map(function (x) { return x.short; }), color: "#0e6ba8" }
+      ], { height: 170, digits: 0, labels: [mg.series[0].date, mg.date] });
+  }
+  function renderChip(body) {
+    var st = panelState(["margin", "shareholding"]);
+    if (st) { body.innerHTML = st; return; }
+    var mg = analysis.data.margin ? marginSummary(analysis.data.margin) : null;
+    var sh = analysis.data.shareholding ? shareholdingSummary(analysis.data.shareholding) : null;
+    var items = chipRiskItems({
+      marginUsagePct: mg ? mg.marginUsagePct : null,
+      marginChange20Pct: mg ? mg.marginChange20Pct : null,
+      shortMarginRatioPct: mg ? mg.shortMarginRatioPct : null,
+      foreignRatioPct: sh ? sh.foreignRatioPct : null,
+      foreignChange20Pp: sh ? sh.foreignChange20Pp : null
+    });
+    var html = "<h3>籌碼風險</h3>" +
+      '<div class="summary">' +
+      '<div class="box"><span>融資使用率</span><b>' +
+      (mg && mg.marginUsagePct != null ? mg.marginUsagePct.toFixed(1) + "%" : "無資料") + "</b></div>" +
+      '<div class="box"><span>券資比</span><b>' +
+      (mg && mg.shortMarginRatioPct != null ? mg.shortMarginRatioPct.toFixed(1) + "%" : "無資料") + "</b></div>" +
+      '<div class="box"><span>外資持股比率</span><b>' +
+      (sh ? sh.foreignRatioPct.toFixed(2) + "%" : "無資料") + "</b>" +
+      (sh ? "<span>" + esc(sh.date) + "・20日 " + (sh.foreignChange20Pp >= 0 ? "+" : "") +
+        sh.foreignChange20Pp.toFixed(2) + " pp</span>" : "") + "</div></div>";
+    if (analysis.errors.margin) html += '<p class="note">融資融券載入失敗：' + esc(analysis.errors.margin) +
+      ' <button class="btn small" data-retry="margin">重試</button></p>';
+    if (analysis.errors.shareholding) html += '<p class="note">外資持股載入失敗：' +
+      esc(analysis.errors.shareholding) + ' <button class="btn small" data-retry="shareholding">重試</button></p>';
+    if (sh && sh.series.length > 1)
+      html += '<canvas class="chart" id="foreignChart"></canvas>' + legend([["外資持股比率 %", "#0e6ba8"]]);
+    html += '<div class="tablewrap"><table class="tbl"><thead><tr><th>項目</th><th>等級</th><th>依據</th></tr></thead><tbody>' +
+      items.map(function (i) {
+        return "<tr><td>" + esc(i.name) + "</td><td>" + esc(i.level) + "</td><td>" + esc(i.detail) + "</td></tr>";
+      }).join("") + "</tbody></table></div>" +
+      srcNote("來源：FinMind TaiwanStockMarginPurchaseShortSale／TaiwanStockShareholding（外資持股比率）。" +
+        "千張大戶股權分散與券商分點為 FinMind 付費資料，免費版查不到，逐項標無資料。等級為透明規則，非買賣建議。");
+    body.innerHTML = html;
+    if (sh && sh.series.length > 1)
+      drawLineChart($("foreignChart"),
+        [{ data: sh.series.map(function (x) { return x.ratio; }), color: "#0e6ba8" }],
+        { height: 150, labels: [sh.series[0].date, sh.date] });
+  }
+
   /* ---- AI研判 ---- */
   function renderAI(body) {
     var st = panelState(["price"]);
@@ -1845,10 +2342,7 @@ if (typeof document !== "undefined") (function () {
         amount: Number(r.CashEarningsDistribution || 0) + Number(r.CashStatutorySurplus || 0) };
     }).filter(function (d) { return d.exDate && d.amount > 0; });
   }
-  function isEtf(code) {
-    var s = securities[code];
-    return (s && s.industry === "ETF") || /^00/.test(code);
-  }
+  function isEtf(code) { return isEtfEntry(securities[code], code); }
   function resolveOrPick(input, resultEl, retry) {
     var r = resolveInput(input.value);
     if (!r) { resultEl.innerHTML = '<p class="empty">找不到「' + esc(input.value) + '」。請確認代號／名稱（名稱表載入後可用名稱搜尋）。</p>'; return null; }
@@ -2511,7 +3005,8 @@ if (typeof document !== "undefined") (function () {
     var n = neededCodes().length;
     var namePart = Object.keys(securities).length
       ? "名稱表 " + Object.keys(securities).length + " 檔已載入" +
-        (secFetchedDate ? "（" + secFetchedDate + "）" : "") + "；"
+        (secFetchedDate ? "（產業分類資料 " + secFetchedDate + "）" : "") + "；" +
+        (secStaleNote ? secStaleNote + "；" : "")
       : "名稱表載入中；";
     if (priceMeta) {
       setStatus(namePart + "顯示快取行情，資料日期 " + priceMeta.dataDate + "（" +
@@ -2531,8 +3026,8 @@ if (typeof document !== "undefined") (function () {
       if (analysis.code) renderAnalysisShell();
       statusHint();
     }).catch(function (e) {
-      setStatus("名稱表載入失敗（" + e.message + "），目前" +
-        (Object.keys(securities).length ? "顯示快取名稱" : "僅顯示代號") +
+      setStatus((secStaleNote || ("名稱表載入失敗（" + e.message + "）")) + "，目前" +
+        (Object.keys(securities).length ? "顯示快取名稱與產業分類" : "僅顯示代號") +
         "；按右上「更新行情」可重試。價格需按「更新行情」逐檔抓取。", true);
     });
   }
