@@ -56,3 +56,26 @@ input,select{font-size:16px;padding:9px 11px;border:1px solid var(--line);border
 footer{padding:16px;text-align:center;color:var(--muted);font-size:13px}
 code{background:#eaf0f7;padding:1px 6px;border-radius:6px}
 @media (max-width:560px){.gridform{grid-template-columns:1fr 1fr}.brand p{display:none}}
+
+/* v0.2.0 個股分析 */
+.analysis-head{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin:6px 0 10px}
+.analysis-head .name{font-weight:700;font-size:20px}
+.analysis-head .meta{font-size:12px;color:var(--muted)}
+.subtabs{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:12px}
+.subtab{border:1px solid var(--line);background:#fff;padding:6px 12px;border-radius:999px;font-size:14px;cursor:pointer;color:var(--ink)}
+.subtab.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.bigprice{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap;margin:8px 0}
+.bigprice .price{font-size:30px}
+.bigprice .meta{font-size:12px;color:var(--muted)}
+.chart{width:100%;display:block;background:#fbfcfe;border:1px solid var(--line);border-radius:10px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:6px 0}
+.legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:4px}
+.retrow{display:flex;gap:16px;flex-wrap:wrap;margin:10px 0;font-size:15px}
+.tablewrap{overflow-x:auto}
+.tbl{border-collapse:collapse;width:100%;font-size:14px}
+.tbl th,.tbl td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:right;white-space:nowrap}
+.tbl th:first-child,.tbl td:first-child{text-align:left}
+.warn{color:var(--danger);background:#fdecea;border-radius:10px;padding:10px 12px;line-height:1.6}
+#analysisBody h3{font-size:16px;margin:16px 0 8px}
+#analysisBody a{color:var(--accent);text-decoration:none;line-height:1.5}
+@media (max-width:560px){main{padding:10px 6px 24px}.panel{padding:12px}.bigprice .price{font-size:26px}}

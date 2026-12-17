@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Taiwan Stock Tracer</title>
-<meta name="description" content="台股與 ETF 盤後分析：自選股、個人持股、匯出匯入。資料僅存於本機瀏覽器。">
+<meta name="description" content="台股與 ETF 盤後分析：自選股、個人持股、個股分析、匯出匯入。資料僅存於本機瀏覽器。">
 <meta name="theme-color" content="#0b2a4a">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon.svg">
@@ -28,7 +28,7 @@
 <nav class="tabs" aria-label="主要功能">
   <button type="button" data-tab="watch" class="tab active">自選股</button>
   <button type="button" data-tab="portfolio" class="tab">個人持股</button>
-  <button type="button" data-tab="search" class="tab">個股查詢</button>
+  <button type="button" data-tab="search" class="tab">個股分析</button>
   <button type="button" data-tab="data" class="tab">匯出／匯入</button>
 </nav>
 
@@ -77,7 +77,7 @@
   <section id="tab-search" class="panel">
     <form id="searchForm" class="row gap addform">
       <div class="acwrap">
-        <input id="searchInput" type="text" autocomplete="off" placeholder="輸入代號或部分名稱查詢">
+        <input id="searchInput" type="text" autocomplete="off" placeholder="輸入代號或部分名稱，進入個股分析">
         <ul id="searchSuggest" class="suggest" hidden></ul>
       </div>
       <button class="btn primary" type="submit">查詢</button>
@@ -112,7 +112,7 @@
 </main>
 
 <footer>
-  <p>Taiwan Stock Tracer v0.1.0・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
+  <p>Taiwan Stock Tracer v0.2.0・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
 </footer>
 
 <script src="app.js"></script>
