@@ -174,6 +174,57 @@ function mergeStates(base, incoming) {
   return { version: SCHEMA_VERSION, groups: groups, activeGroupId: base.activeGroupId, portfolio: portfolio };
 }
 
+/* ---- 分數說明資料（與 computeScore / fiveFactorScore 實際規則一致，測試會斷言） ---- */
+var SCORE_SIGNAL_MIN = 65; /* >=65 偏多（回測訊號門檻） */
+var SCORE_WATCH_MIN = 45;  /* 45–64 觀望、<45 偏弱 */
+var SCORE_BANDS = [
+  { min: SCORE_SIGNAL_MIN, label: "偏多", desc: "多數面向同時偏強，規則模型認為進場時機相對有利；仍可能下跌，回測命中率見下方。" },
+  { min: SCORE_WATCH_MIN, label: "觀望", desc: "面向強弱互見，沒有明顯優勢，等趨勢或量能更明確再評估。" },
+  { min: 0, label: "偏弱", desc: "多數面向偏弱（趨勢向下、過熱或量能不足），規則模型認為時機不利。" }
+];
+var SCORE_PART_INFO = [
+  { key: "均線趨勢", max: 30, min: 0, what: "看股價與均線的排列方向：趨勢向上、短均線在長均線上方，代表近期買盤占上風。",
+    rules: ["收盤價站上 5 日均線：+8 分", "5 日均線在 20 日均線（月線）上方：+10 分", "20 日均線在 60 日均線（季線）上方：+12 分", "三項皆不符合：0 分"] },
+  { key: "月線乖離", max: 20, min: 0, what: "看股價離月線（20 日均線）多遠：貼近月線代表沒追高也沒深跌，位置相對健康。",
+    rules: ["乖離 -3%～+5%（貼近月線）：20 分", "乖離 +5%～+10% 或 -8%～-3%：12 分", "乖離超過 +10%（短線過熱）：4 分", "乖離低於 -8%（深跌）：5 分"] },
+  { key: "RSI", max: 20, min: 0, what: "RSI 看近 14 日漲跌力道（0–100）：中段代表力道溫和，太高是過熱、太低是弱勢。",
+    rules: ["RSI 45–65（溫和偏強）：20 分", "RSI 65–75 或 35–45：12 分", "RSI 超過 75（過熱）：4 分", "RSI 低於 35（弱勢）：6 分"] },
+  { key: "KD", max: 15, min: 0, what: "以近 9 日高低區間看收盤位置（RSV 近似 K 值，0–100）：中高段代表買盤積極但未極端。",
+    rules: ["RSV 40–75：15 分", "RSV 75–90 或 20–40：9 分", "RSV 超過 90（極端過熱）：3 分", "RSV 低於 20（弱勢）：5 分"] },
+  { key: "量能", max: 15, min: 0, what: "看今日成交量相對近 5 日均量（量比）：溫和放大代表有人進場，爆量或量縮都扣分。",
+    rules: ["量比 1–2 倍（溫和放大）：15 分", "量比 2–3 倍或 0.7–1 倍：10 分", "量比超過 3 倍（爆量）：5 分", "量比低於 0.7 倍（量縮）：5 分"] },
+  { key: "追高扣分", max: 0, min: -15, what: "過熱保護：漲太多、指標太熱時直接扣分，避免在情緒最高點追價。",
+    rules: ["月線乖離超過 +12%：-10 分", "RSI 超過 80：-5 分", "兩者皆未觸發：0 分（不扣）"] }
+];
+var FIVE_FACTOR_INFO = [
+  { key: "技術面", max: 100, min: 0, what: "就是 AI研判的進場時機分數（均線／乖離／RSI／KD／量能／追高扣分），點各項目可看細則。",
+    rules: ["與進場時機分數相同，0–100 分", "≥65 偏多、45–64 觀望、<45 偏弱"] },
+  { key: "估值面", max: 100, min: 0, what: "看現在的本益比與殖利率在自己近一年裡算貴還是便宜（百分位），不是跟同業比。",
+    rules: ["本益比百分位越低（越便宜）分數越高，權重 0.7", "殖利率百分位越高分數越高，權重 0.3", "ETF 多無本益比資料，可能只計殖利率或顯示無資料"] },
+  { key: "法人面", max: 100, min: 0, what: "看三大法人近 20 日淨買超占成交量的比例：法人持續買進代表籌碼有人承接。",
+    rules: ["50 分為中性（法人買賣大致抵銷）", "淨買超占量每 +0.1%，約 +1 分；淨賣超反之扣分", "夾在 0–100 分"] },
+  { key: "基本面", max: 100, min: 0, what: "看最新月營收與最新季 EPS 的年增率：成長越快分數越高，衰退扣分。",
+    rules: ["月營收年增率換算：50＋年增率%（夾 0–100）", "EPS 年增率換算：50＋年增率%÷2（夾 0–100）", "兩者平均；ETF 無營收／EPS，顯示無資料"] },
+  { key: "籌碼面", max: 100, min: 0, what: "量能代理指標：近 20 日上漲日的成交量占總量比例，漲時量大代表買盤積極。",
+    rules: ["上漲日量占比 ×100 即分數（0–100）", "50 分約當漲跌日量能各半", "非股權分散資料，僅為量能代理"] }
+];
+function scoreBandOf(score) {
+  for (var i = 0; i < SCORE_BANDS.length; i++)
+    if (score >= SCORE_BANDS[i].min) return SCORE_BANDS[i];
+  return SCORE_BANDS[SCORE_BANDS.length - 1];
+}
+/* 同產業/同類型逐檔抓取：待抓清單與自動觸發判斷（純函式） */
+function peerTodoList(codes, peers, withValuation) {
+  return (codes || []).filter(function (c) {
+    var p = (peers || {})[c];
+    return !p || p.error || (withValuation && p.per === undefined);
+  });
+}
+function shouldAutoFetchPeers(opts) {
+  opts = opts || {};
+  return !opts.running && !opts.attempted && (opts.todoCount || 0) > 0;
+}
+
 /* ---- 預測進場時機點規則分數（透明規則，僅供參考） ----
    輸入 rows: [{date, close, volume}] 由舊到新，至少 65 筆。
    配分：均線趨勢 30、月線乖離 20、RSI 20、KD 15、量能 15，追高扣分最多 -15，夾在 0–100。 */
@@ -227,7 +278,7 @@ function computeScore(rows) {
   if (rsi > 80) penalty -= 5;
   parts["追高扣分"] = penalty; score += penalty;
   score = Math.max(0, Math.min(100, Math.round(score)));
-  var verdict = score >= 65 ? "偏多" : score >= 45 ? "觀望" : "偏弱";
+  var verdict = scoreBandOf(score).label;
   return { score: score, verdict: verdict, parts: parts, bias: bias, rsi: rsi, date: rows[rows.length - 1].date };
 }
 
@@ -386,32 +437,49 @@ function fiveFactorScore(input) {
 }
 
 /* 進場時機分數歷史回測：每個交易日只用當日（含）以前資料算分（無未來函數）。
-   訊號日 = 分數 >=65（偏多）；正確 = 之後 20 個交易日報酬 > 0。
-   對照組 = 任一天買入（同期間所有可評估日）。 */
+   訊號日 = 分數 >=65（偏多）；正確 = 之後 N 個交易日報酬 > 0（N=20 為主判定，另計 60 日長期持有）。
+   未滿 N 日的訊號標「尚未到期」，不計入該持有期統計、另外列未到期數。
+   對照組 = 任一天買入（同期間所有可評估日，各持有期分別計已到期者）。 */
 function backtestScore(rows) {
   if (!rows || rows.length < 90) return null;
-  var sig = [], ctrl = [];
+  var sig = [], ctrl20 = [], ctrl60 = [];
   for (var i = 64; i < rows.length; i++) {
-    if (i + 20 >= rows.length) break;
-    var s = computeScore(rows.slice(0, i + 1));
-    if (!s) continue;
-    var r5 = rows[i + 5].close / rows[i].close - 1;
-    var r10 = rows[i + 10].close / rows[i].close - 1;
-    var r20 = rows[i + 20].close / rows[i].close - 1;
-    ctrl.push(r20);
-    if (s.score >= 65) sig.push({ date: rows[i].date, score: s.score, r5: r5, r10: r10, r20: r20 });
+    var sc = computeScore(rows.slice(0, i + 1));
+    if (!sc) continue;
+    function ret(n) { return i + n < rows.length ? rows[i + n].close / rows[i].close - 1 : null; }
+    var r20 = ret(20), r60 = ret(60);
+    if (r20 != null) ctrl20.push(r20);
+    if (r60 != null) ctrl60.push(r60);
+    if (sc.score >= SCORE_SIGNAL_MIN)
+      sig.push({ date: rows[i].date, score: sc.score, r5: ret(5), r10: ret(10), r20: r20, r60: r60 });
   }
-  if (!ctrl.length) return null;
-  function avg(a, k) { return a.length ? a.reduce(function (x, y) { return x + (k ? y[k] : y); }, 0) / a.length : null; }
-  var correct = sig.filter(function (x) { return x.r20 > 0; }).length;
-  var ctrlCorrect = ctrl.filter(function (x) { return x > 0; }).length;
+  if (!ctrl20.length) return null;
+  function matured(a, k) { return a.filter(function (x) { return x[k] != null; }); }
+  function avg(a, k) {
+    var m = k ? matured(a, k) : a;
+    return m.length ? m.reduce(function (x, y) { return x + (k ? y[k] : y); }, 0) / m.length : null;
+  }
+  function hit(a, k) {
+    var m = k ? matured(a, k) : a;
+    return m.length ? m.filter(function (x) { return (k ? x[k] : x) > 0; }).length / m.length * 100 : null;
+  }
+  var sig20 = matured(sig, "r20"), sig60 = matured(sig, "r60");
+  var correct = sig20.filter(function (x) { return x.r20 > 0; }).length;
+  var correct60 = sig60.filter(function (x) { return x.r60 > 0; }).length;
   return {
-    signals: sig.length, correct: correct, wrong: sig.length - correct,
-    hitRate: sig.length ? correct / sig.length * 100 : null,
-    avg5: avg(sig, "r5"), avg10: avg(sig, "r10"), avg20: avg(sig, "r20"),
-    controlDays: ctrl.length, controlHitRate: ctrlCorrect / ctrl.length * 100,
-    controlAvg20: avg(ctrl),
+    signals: sig20.length, signalsAll: sig.length, pending20: sig.length - sig20.length,
+    correct: correct, wrong: sig20.length - correct,
+    hitRate: hit(sig, "r20"),
+    avg5: avg(sig20, "r5"), avg10: avg(sig20, "r10"), avg20: avg(sig, "r20"),
+    signals60: sig60.length, pending60: sig.length - sig60.length,
+    correct60: correct60, wrong60: sig60.length - correct60,
+    hitRate60: hit(sig, "r60"), avg60: avg(sig, "r60"),
+    controlDays: ctrl20.length, controlHitRate: hit(ctrl20),
+    controlAvg20: avg(ctrl20),
+    controlDays60: ctrl60.length, controlHitRate60: hit(ctrl60),
+    controlAvg60: avg(ctrl60),
     from: rows[64].date, to: rows[rows.length - 21].date,
+    lastDate: rows[rows.length - 1].date,
     recent: sig.slice(-15).reverse()
   };
 }
@@ -949,7 +1017,11 @@ if (typeof module !== "undefined" && module.exports) {
     buildSecuritiesMap: buildSecuritiesMap, mergeSecurities: mergeSecurities, median: median,
     industryPeers: industryPeers, etfType: etfType, sameTypeEtfs: sameTypeEtfs,
     aggregateIndustryWeights: aggregateIndustryWeights, marginSummary: marginSummary,
-    shareholdingSummary: shareholdingSummary, momentumJudge: momentumJudge, chipRiskItems: chipRiskItems
+    shareholdingSummary: shareholdingSummary, momentumJudge: momentumJudge, chipRiskItems: chipRiskItems,
+    SCORE_SIGNAL_MIN: SCORE_SIGNAL_MIN, SCORE_WATCH_MIN: SCORE_WATCH_MIN,
+    SCORE_BANDS: SCORE_BANDS, SCORE_PART_INFO: SCORE_PART_INFO,
+    FIVE_FACTOR_INFO: FIVE_FACTOR_INFO, scoreBandOf: scoreBandOf,
+    peerTodoList: peerTodoList, shouldAutoFetchPeers: shouldAutoFetchPeers
   };
 }
 
@@ -1460,6 +1532,18 @@ if (typeof document !== "undefined") (function () {
     } catch (e) { /* quota：快取失敗不影響使用 */ }
   }
 
+  var LS_PEERS = "ghmd-pwa-peers-v1";
+  function loadPeerCache() {
+    try {
+      var c = JSON.parse(localStorage.getItem(LS_PEERS) || "null");
+      return c && c.date === todayStr() && c.peers ? c.peers : {};
+    } catch (e) { return {}; }
+  }
+  function savePeerCache() {
+    try {
+      localStorage.setItem(LS_PEERS, JSON.stringify({ date: todayStr(), peers: analysis.peers }));
+    } catch (e) { /* quota：快取失敗不影響使用 */ }
+  }
   var DATASETS = {
     price:    { ds: "TaiwanStockPrice", days: 900 },
     inst:     { ds: "TaiwanStockInstitutionalInvestorsBuySell", days: 60 },
@@ -1472,7 +1556,7 @@ if (typeof document !== "undefined") (function () {
   };
   function openAnalysis(code) {
     analysis = { code: code, sub: "overview", data: {}, errors: {}, loading: {}, newsDate: null,
-      peers: {}, peerFetch: null };
+      peers: loadPeerCache(), peerFetch: null, peerAuto: {} };
     switchTab("search");
     renderAnalysisShell();
     var cached = loadAnalysisCache(code);
@@ -1675,6 +1759,41 @@ if (typeof document !== "undefined") (function () {
     }).join("") + "</div>";
   }
 
+  /* ---- 分數互動說明（點按展開，button + aria-expanded） ---- */
+  var explainSeq = 0;
+  function explainItem(info, currentText) {
+    var id = "explain-" + (++explainSeq);
+    return '<div class="explain"><button type="button" class="explain-btn" aria-expanded="false" ' +
+      'aria-controls="' + id + '">' + esc(info.key) + "：" + esc(currentText) +
+      ' <span class="explain-hint">說明 ▾</span></button>' +
+      '<div class="explain-body" id="' + id + '" hidden>' +
+      "<p>" + esc(info.what) + "</p><p><b>配分：</b>" +
+      (info.min < 0 ? info.min + "～0 分（扣分項）" : "滿分 " + info.max + " 分") + "</p><ul>" +
+      info.rules.map(function (r) { return "<li>" + esc(r) + "</li>"; }).join("") + "</ul></div></div>";
+  }
+  function bindExplain(root) {
+    Array.prototype.forEach.call(root.querySelectorAll(".explain-btn"), function (b) {
+      b.addEventListener("click", function () {
+        var body = document.getElementById(b.getAttribute("aria-controls"));
+        var open = b.getAttribute("aria-expanded") === "true";
+        b.setAttribute("aria-expanded", String(!open));
+        if (body) body.hidden = open;
+        var hint = b.querySelector(".explain-hint");
+        if (hint) hint.textContent = open ? "說明 ▾" : "收合 ▴";
+      });
+    });
+  }
+  function bandExplain(currentScore) {
+    return '<div class="explain"><button type="button" class="explain-btn" aria-expanded="false" ' +
+      'aria-controls="explain-bands">總分怎麼判讀（0–100 分） <span class="explain-hint">說明 ▾</span></button>' +
+      '<div class="explain-body" id="explain-bands" hidden><ul>' +
+      SCORE_BANDS.map(function (b, i) {
+        var range = i === 0 ? b.min + " 分以上" : b.min + "–" + (SCORE_BANDS[i - 1].min - 1) + " 分";
+        return "<li><b>" + range + "・" + esc(b.label) + "</b>：" + esc(b.desc) + "</li>";
+      }).join("") + "</ul><p>目前 " + currentScore + " 分，落在「" +
+      esc(scoreBandOf(currentScore).label) + "」區間。分數是規則模型彙總，不是漲跌保證。</p></div></div>";
+  }
+
   /* ---- 總覽 ---- */
   function renderOverview(body) {
     var st = panelState(["price"]);
@@ -1746,12 +1865,17 @@ if (typeof document !== "undefined") (function () {
         return '<div class="box"><span>' + k + "</span><b>" +
           (five.factors[k] == null ? "無資料" : five.factors[k]) + "</b></div>";
       }).join("") + "</div>" +
+      '<p class="note">點任一面向看它在看什麼、怎麼算：</p>' +
+      FIVE_FACTOR_INFO.map(function (info) {
+        return explainItem(info, five.factors[info.key] == null ? "無資料" : five.factors[info.key] + " / 100 分");
+      }).join("") +
       srcNote("算法：五面向等權（各 20%）。技術面＝進場時機規則分數；估值面＝本益比近一年百分位（越低越高分，權重 0.7）＋殖利率百分位（0.3）；" +
         "法人面＝50＋近20日三大法人淨買超股數÷近20日總成交量×1000（夾 0–100）；基本面＝最新月營收年增率與最新季 EPS 年增率換算後平均；" +
         "籌碼面＝近20日上漲日成交量占比×100。缺資料的面向顯示「無資料」，綜合分改以有資料面向平均（本次 " +
         five.available + "/5 面向有資料）。此為規則模型，非買賣建議。") +
       (entry ? '<p>進場時機分數 <b>' + entry.score + " 分・" + entry.verdict + "</b>（" +
         esc(entry.date) + "），詳見「AI研判」分頁。</p>" : "<p>進場時機分數：無資料（歷史不足 65 個交易日）。</p>");
+    bindExplain(body);
     drawLineChart($("ovChart"), [
       { data: view.map(function (r) { return r.close; }), color: "#b8860b", width: 2 },
       { data: ma20, color: "#2563eb" }, { data: ma60, color: "#9333ea" }
@@ -1986,10 +2110,7 @@ if (typeof document !== "undefined") (function () {
   function fetchPeers(codes, withValuation) {
     if (analysis.peerFetch && analysis.peerFetch.running) return;
     var code = analysis.code;
-    var todo = codes.filter(function (c) {
-      var p = analysis.peers[c];
-      return !p || (withValuation && p.per === undefined);
-    });
+    var todo = peerTodoList(codes, analysis.peers, withValuation);
     analysis.peerFetch = { running: true, done: 0, total: todo.length, cancel: false };
     renderAnalysisBody();
     var chain = Promise.resolve();
@@ -2031,6 +2152,7 @@ if (typeof document !== "undefined") (function () {
       });
     });
     chain.then(function () {
+      savePeerCache();
       if (analysis.code !== code) return;
       analysis.peerFetch.running = false;
       renderAnalysisBody();
@@ -2039,11 +2161,33 @@ if (typeof document !== "undefined") (function () {
   function peerFetchControls(codes, limit, withValuation, label) {
     var pf = analysis.peerFetch;
     if (pf && pf.running)
-      return '<p class="note" id="peerProgress">抓取中 ' + pf.done + "/" + pf.total + " 檔…</p>" +
+      return '<p class="note" id="peerProgress">自動抓取中 ' + pf.done + "/" + pf.total +
+        " 檔（逐檔請求 FinMind，免費額度有限）…</p>" +
         '<div class="actions"><button class="btn small" id="peerCancel">取消抓取</button></div>';
-    return '<div class="actions"><button class="btn small" id="peerFetch">' + esc(label) +
-      "（最多 " + limit + " 檔，優先自選／持股內的同類，其餘依代號排序；每檔 " +
+    var sample = prioritizedPeers(codes, limit);
+    var errs = sample.filter(function (c) { return analysis.peers[c] && analysis.peers[c].error; });
+    var todo = peerTodoList(sample, analysis.peers, withValuation);
+    var html = "";
+    if (errs.length)
+      html += '<p class="warn">有 ' + errs.length + " 檔抓取失敗：" +
+        esc(analysis.peers[errs[0]].error) + "。可按下方按鈕重試失敗的檔。</p>";
+    if (!todo.length && sample.length)
+      html += '<p class="note">同類行情已抓取（今日快取重用，不重複請求）。</p>';
+    html += '<div class="actions"><button class="btn small" id="peerFetch">' + esc(label) +
+      "（開啟本頁自動抓取；最多 " + limit + " 檔，優先自選／持股內的同類，其餘依代號排序；每檔 " +
       (withValuation ? "2–3" : "1") + " 個 FinMind 請求）</button></div>";
+    return html;
+  }
+  function maybeAutoFetchPeers(sub, codes, limit, withValuation) {
+    var sample = prioritizedPeers(codes, limit);
+    var todo = peerTodoList(sample, analysis.peers, withValuation);
+    if (!shouldAutoFetchPeers({ running: !!(analysis.peerFetch && analysis.peerFetch.running),
+        attempted: !!analysis.peerAuto[sub], todoCount: todo.length })) return;
+    analysis.peerAuto[sub] = true;
+    var code = analysis.code;
+    setTimeout(function () {
+      if (analysis.code === code && analysis.sub === sub) fetchPeers(sample, withValuation);
+    }, 0);
   }
   function bindPeerControls(codes, limit, withValuation) {
     var b = $("peerFetch"), c = $("peerCancel");
@@ -2103,6 +2247,7 @@ if (typeof document !== "undefined") (function () {
       "。行情逐檔抓 FinMind TaiwanStockPrice，受免費額度限制只抓上限內樣本並標明檔數。");
     body.innerHTML = html;
     bindPeerControls(cand.codes, 30, false);
+    maybeAutoFetchPeers("chain", cand.codes, 30, false);
   }
   function selfMetrics() {
     var rows = priceRows(), last = rows[rows.length - 1];
@@ -2152,6 +2297,7 @@ if (typeof document !== "undefined") (function () {
         (secStaleNote ? "；" + esc(secStaleNote) : "") + "。");
     body.innerHTML = html;
     bindPeerControls(cand.codes, 15, true);
+    maybeAutoFetchPeers("indcompare", cand.codes, 15, true);
   }
   function renderMomentum(body) {
     var st = panelState(["inst", "margin", "price"]);
@@ -2249,8 +2395,12 @@ if (typeof document !== "undefined") (function () {
     var entry = computeScore(rows);
     if (!entry) { body.innerHTML = '<p class="empty">無資料：歷史不足 65 個交易日，無法計算分數。</p>'; return; }
     var bt = backtestScore(rows);
-    var partRows = Object.keys(entry.parts).map(function (k) {
-      return "<tr><td>" + esc(k) + "</td><td>" + entry.parts[k] + "</td></tr>";
+    var partHtml = SCORE_PART_INFO.map(function (info) {
+      var v = entry.parts[info.key];
+      var cur = (v > 0 ? "+" : "") + v + " / " + (info.min < 0 ? "0" : info.max) + " 分";
+      if (info.key === "月線乖離") cur += "（乖離 " + entry.bias.toFixed(1) + "%）";
+      if (info.key === "RSI") cur += "（RSI " + entry.rsi.toFixed(1) + "）";
+      return explainItem(info, cur);
     }).join("");
     var btHtml = "";
     if (!bt) btHtml = '<p class="empty">回測：無資料（歷史不足）。</p>';
@@ -2263,6 +2413,11 @@ if (typeof document !== "undefined") (function () {
         '<div class="box"><span>正確／錯誤（20日後上漲）</span><b>' + bt.correct + "／" + bt.wrong + "</b></div>" +
         '<div class="box"><span>訊號命中率</span><b>' + (bt.hitRate == null ? "無資料" : bt.hitRate.toFixed(1) + "%") + "</b></div>" +
         '<div class="box"><span>對照組：任一天買入命中率</span><b>' + bt.controlHitRate.toFixed(1) + "%</b></div>" +
+        '<div class="box"><span>60日命中率（長期持有）</span><b>' +
+        (bt.hitRate60 == null ? "無資料" : bt.hitRate60.toFixed(1) + "%") + "</b><span>已到期 " +
+        bt.signals60 + " 次・未到期 " + bt.pending60 + " 次</span></div>" +
+        '<div class="box"><span>對照組 60日命中率</span><b>' +
+        (bt.controlHitRate60 == null ? "無資料" : bt.controlHitRate60.toFixed(1) + "%") + "</b></div>" +
         "</div>" +
         '<p class="' + (beat ? "" : "warn") + '">' + (bt.signals === 0
           ? "期間內沒有出現偏多訊號，無法評估命中率。"
@@ -2272,28 +2427,42 @@ if (typeof document !== "undefined") (function () {
               bt.controlHitRate.toFixed(1) + "%），此分數在此期間沒有展現預測優勢，請勿單獨依賴。") + "</p>" +
         '<div class="tablewrap"><table class="tbl"><thead><tr><th>訊號後</th><th>平均報酬（未含息）</th></tr></thead><tbody>' +
         [["5 個交易日", bt.avg5], ["10 個交易日", bt.avg10], ["20 個交易日", bt.avg20],
-         ["對照組 20 日（任一天）", bt.controlAvg20]].map(function (x) {
+         ["60 個交易日（約一季，長期持有）", bt.avg60],
+         ["對照組 20 日（任一天）", bt.controlAvg20],
+         ["對照組 60 日（任一天）", bt.controlAvg60]].map(function (x) {
           return "<tr><td>" + x[0] + "</td><td>" + (x[1] == null ? "無資料" :
             '<span class="' + (x[1] >= 0 ? "up" : "down") + '">' + (x[1] >= 0 ? "+" : "") +
             (x[1] * 100).toFixed(2) + "%</span>") + "</td></tr>";
         }).join("") + "</tbody></table></div>" +
-        (bt.recent.length ? "<h3>最近訊號</h3><div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>日期</th><th>分數</th><th>20日後報酬</th><th>判定</th></tr></thead><tbody>" +
+        '<p class="note">60 日為約一季的長期持有口徑：只計已滿 60 個交易日的訊號（' + bt.signals60 +
+        " 次，正確 " + bt.correct60 + "／錯誤 " + bt.wrong60 + "），未滿者 " + bt.pending60 +
+        " 次標「尚未到期」，不算對也不算錯；對照組同口徑（已到期 " + bt.controlDays60 + " 天）。" +
+        (bt.hitRate60 != null && bt.controlHitRate60 != null && bt.hitRate60 <= bt.controlHitRate60
+          ? "<b>60 日命中率同樣未優於對照組</b>（" + bt.hitRate60.toFixed(1) + "% vs " +
+            bt.controlHitRate60.toFixed(1) + "%），長期持有口徑也沒有展現預測優勢。" : "") + "</p>" +
+        (bt.recent.length ? "<h3>最近訊號</h3><div class=\"tablewrap\"><table class=\"tbl\"><thead><tr><th>日期</th><th>分數</th><th>20日後報酬</th><th>60日後報酬</th><th>判定（20日）</th></tr></thead><tbody>" +
           bt.recent.map(function (x) {
-            return "<tr><td>" + esc(x.date) + "</td><td>" + x.score + '</td><td><span class="' +
-              (x.r20 >= 0 ? "up" : "down") + '">' + (x.r20 >= 0 ? "+" : "") + (x.r20 * 100).toFixed(2) +
-              "%</span></td><td>" + (x.r20 > 0 ? "正確" : "錯誤") + "</td></tr>";
+            function rc(v) {
+              return v == null ? "尚未到期" : '<span class="' + (v >= 0 ? "up" : "down") + '">' +
+                (v >= 0 ? "+" : "") + (v * 100).toFixed(2) + "%</span>";
+            }
+            return "<tr><td>" + esc(x.date) + "</td><td>" + x.score + "</td><td>" + rc(x.r20) +
+              "</td><td>" + rc(x.r60) + "</td><td>" +
+              (x.r20 == null ? "尚未到期" : x.r20 > 0 ? "正確" : "錯誤") + "</td></tr>";
           }).join("") + "</tbody></table></div>" : "");
     }
     body.innerHTML =
       "<h3>預測進場時機點（" + esc(entry.date) + "）</h3>" +
       '<div class="bigprice"><span class="price">' + entry.score + ' 分</span><span class="score ' +
       (entry.score >= 65 ? "good" : entry.score < 45 ? "weak" : "") + '">' + entry.verdict + "</span></div>" +
-      '<div class="tablewrap"><table class="tbl"><thead><tr><th>項目</th><th>得分</th></tr></thead><tbody>' +
-      partRows + "</tbody></table></div>" +
+      bandExplain(entry.score) +
+      '<p class="note">點任一項目看它在看什麼、滿分多少、怎麼給分：</p>' + partHtml +
       srcNote("算法：均線趨勢 30／月線乖離 20／RSI 20／KD 15／量能 15／追高扣分（月線乖離 " +
         entry.bias.toFixed(1) + "%、RSI " + entry.rsi.toFixed(1) + "）。≥65 偏多、45–64 觀望、<45 偏弱。" +
-        "回測每個交易日只用當日以前資料算分（無未來函數），正確定義為之後 20 個交易日報酬 > 0（未含息）。" +
+        "回測每個交易日只用當日以前資料算分（無未來函數），正確定義為之後 20 個交易日報酬 > 0（未含息、未扣交易成本），" +
+        "60 日同口徑代表約一季長期持有，未到期訊號不計入。" +
         "此為透明規則模型，非買賣建議、不保證獲利。") + btHtml;
+    bindExplain(body);
   }
 
   /* ---- 相關新聞 ---- */
@@ -2859,6 +3028,7 @@ if (typeof document !== "undefined") (function () {
     t.addEventListener("click", function () {
       switchTab(t.getAttribute("data-tab"));
       if (t.getAttribute("data-tab") === "alerts" && !alertsState.ran) runAlerts();
+      if (t.getAttribute("data-tab") === "report") generateReport();
     });
   });
 

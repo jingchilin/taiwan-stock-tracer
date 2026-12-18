@@ -195,7 +195,7 @@
         <button id="screenCancel" class="btn" type="button" hidden>取消</button>
       </div>
     </form>
-    <p class="note">逐檔抓取範圍內股票價格（每檔 1 個 FinMind 請求，當日分析快取可重用）。全市場篩選受 FinMind 免費額度限制，此功能僅掃描你的自選範圍。點結果列進入個股分析。</p>
+    <p class="note">逐檔抓取範圍內股票價格（每檔 1 個 FinMind 請求，當日分析快取可重用）。<b>此頁不會自動掃描</b>：先設定條件、按「開始掃描」才逐檔抓取，避免每次開啟都消耗 FinMind 免費額度。全市場篩選受免費額度限制，此功能僅掃描你的自選範圍。點結果列進入個股分析。</p>
     <div id="screenProgress"></div>
     <div id="screenResult"></div>
   </section>
@@ -207,8 +207,8 @@
       <button id="reportCopy" class="btn" type="button">複製 Markdown</button>
       <button id="reportDownload" class="btn" type="button">下載 .md</button>
     </div>
-    <p class="note">依目前已抓到的行情／分數／警示資料產生，不會另外抓取。資料不足時報告會明說，請先「更新行情」並執行持倉警示檢查。</p>
-    <pre id="reportPreview" class="reportpre">尚未產生報告。</pre>
+    <p class="note">開啟此分頁會自動依目前已抓到的行情／分數／警示資料產生報告（本機計算，不另外抓取）；資料更新後按「產生今日報告」重新產生。資料不足時報告會明說，請先「更新行情」並執行持倉警示檢查。</p>
+    <pre id="reportPreview" class="reportpre">開啟此分頁自動產生。</pre>
   </section>
 
   <!-- 匯出匯入 -->
@@ -238,7 +238,7 @@
 </main>
 
 <footer>
-  <p>Taiwan Stock Tracer v0.4.0・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
+  <p>Taiwan Stock Tracer v0.4.1・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
 </footer>
 
 <script src="app.js"></script>
