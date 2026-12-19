@@ -200,11 +200,11 @@ var FIVE_FACTOR_INFO = [
   { key: "技術面", max: 100, min: 0, what: "就是 AI研判的進場時機分數（均線／乖離／RSI／KD／量能／追高扣分），點各項目可看細則。",
     rules: ["與進場時機分數相同，0–100 分", "≥65 偏多、45–64 觀望、<45 偏弱"] },
   { key: "估值面", max: 100, min: 0, what: "看現在的本益比與殖利率在自己近一年裡算貴還是便宜（百分位），不是跟同業比。",
-    rules: ["本益比百分位越低（越便宜）分數越高，權重 0.7", "殖利率百分位越高分數越高，權重 0.3", "ETF 多無本益比資料，可能只計殖利率或顯示無資料"] },
+    rules: ["本益比百分位越低（越便宜）分數越高，權重 0.7", "殖利率百分位越高分數越高，權重 0.3", "ETF 無本益比（來源未提供），估值面改只計殖利率：近12個月現金配息合計÷收盤價，百分位以近一年逐日同口徑殖利率計算"] },
   { key: "法人面", max: 100, min: 0, what: "看三大法人近 20 日淨買超占成交量的比例：法人持續買進代表籌碼有人承接。",
     rules: ["50 分為中性（法人買賣大致抵銷）", "淨買超占量每 +0.1%，約 +1 分；淨賣超反之扣分", "夾在 0–100 分"] },
   { key: "基本面", max: 100, min: 0, what: "看最新月營收與最新季 EPS 的年增率：成長越快分數越高，衰退扣分。",
-    rules: ["月營收年增率換算：50＋年增率%（夾 0–100）", "EPS 年增率換算：50＋年增率%÷2（夾 0–100）", "兩者平均；ETF 無營收／EPS，顯示無資料"] },
+    rules: ["月營收年增率換算：50＋年增率%（夾 0–100）", "EPS 年增率換算：50＋年增率%÷2（夾 0–100）", "兩者平均；ETF 無月營收／EPS，基本面標「不適用」不計入綜合"] },
   { key: "籌碼面", max: 100, min: 0, what: "量能代理指標：近 20 日上漲日的成交量占總量比例，漲時量大代表買盤積極。",
     rules: ["上漲日量占比 ×100 即分數（0–100）", "50 分約當漲跌日量能各半", "非股權分散資料，僅為量能代理"] }
 ];
@@ -217,7 +217,7 @@ function scoreBandOf(score) {
 function peerTodoList(codes, peers, withValuation) {
   return (codes || []).filter(function (c) {
     var p = (peers || {})[c];
-    return !p || p.error || (withValuation && p.per === undefined);
+    return !p || p.error || (withValuation && (p.per === undefined || p.yieldBasis === undefined));
   });
 }
 function shouldAutoFetchPeers(opts) {
@@ -491,6 +491,52 @@ function dividendAdjustedReturn(startClose, endClose, startDate, endDate, cashDi
     return d.exDate > startDate && d.exDate <= endDate;
   }).reduce(function (a, d) { return a + d.amount; }, 0);
   return { ret: (endClose + div) / startClose - 1, cashDiv: div };
+}
+
+/* 近12個月現金殖利率（ETF 用；FinMind TaiwanStockPER 對 ETF 回 0 列，2026-12-19 實測）。
+   口徑：除息日在 (asOf 前12個月, asOf] 的現金配息合計 ÷ asOf 收盤價，不年化。
+   cashDivs=[{exDate, amount}]（全部歷史）；priceStartDate 為價格歷史起日（判斷期間是否滿一年）。
+   partial=true 表示配息/價格歷史未滿一年：數字是實際期間合計，未年化冒充。 */
+function trailingYield(cashDivs, close, asOf, priceStartDate) {
+  if (!close || !(close > 0) || !asOf) return null;
+  var y = Number(asOf.slice(0, 4)) - 1, rest = asOf.slice(4);
+  if (rest === "-02-29") rest = "-02-28";
+  var from = y + rest;
+  var divs = (cashDivs || []).filter(function (d) {
+    return d.exDate && d.amount > 0;
+  }).slice().sort(function (a, b) { return a.exDate < b.exDate ? -1 : 1; });
+  var inWin = divs.filter(function (d) { return d.exDate > from && d.exDate <= asOf; });
+  var total = inWin.reduce(function (a, d) { return a + d.amount; }, 0);
+  var firstEver = divs.length ? divs[0].exDate : null;
+  var partial = (priceStartDate && priceStartDate > from) ||
+    (firstEver && firstEver > from && !divs.some(function (d) { return d.exDate <= from; }));
+  return {
+    yieldPct: total / close * 100, total: total, count: inWin.length,
+    from: from, to: asOf, divs: inWin, firstExDate: firstEver,
+    partial: !!partial, hasHistory: divs.length > 0
+  };
+}
+/* 近一年逐日同口徑殖利率百分位：rows=[{date,close}]，取最後 maxDays 日，
+   每日以該日往前12個月配息合計÷該日收盤，算目前值在序列中的百分位。 */
+function trailingYieldPercentile(rows, cashDivs, maxDays) {
+  if (!rows || rows.length < 20) return null;
+  var divs = (cashDivs || []).filter(function (d) { return d.exDate && d.amount > 0; })
+    .slice().sort(function (a, b) { return a.exDate < b.exDate ? -1 : 1; });
+  var cum = [0];
+  divs.forEach(function (d) { cum.push(cum[cum.length - 1] + d.amount); });
+  function sumUpTo(date) {
+    var lo = 0, hi = divs.length;
+    while (lo < hi) { var mid = (lo + hi) >> 1; if (divs[mid].exDate <= date) lo = mid + 1; else hi = mid; }
+    return cum[lo];
+  }
+  var view = rows.slice(-(maxDays || 240));
+  var series = view.map(function (r) {
+    var y = Number(r.date.slice(0, 4)) - 1, rest = r.date.slice(4);
+    if (rest === "-02-29") rest = "-02-28";
+    var win = sumUpTo(r.date) - sumUpTo(y + rest);
+    return r.close > 0 ? win / r.close * 100 : null;
+  });
+  return percentileRank(series, series[series.length - 1]);
 }
 
 
@@ -975,7 +1021,7 @@ function chipRiskItems(input) {
   var items = [];
   function add(name, level, detail) { items.push({ name: name, level: level, detail: detail }); }
   if (input.marginUsagePct == null || !isFinite(input.marginUsagePct))
-    add("融資使用率", "無資料", "FinMind 查無融資資料（ETF 無融資）");
+    add("融資使用率", "無資料", "FinMind 查無融資資料（來源未收錄或該檔無融資）");
   else add("融資使用率", input.marginUsagePct >= 30 ? "偏高" : input.marginUsagePct >= 15 ? "中" : "低",
     "融資餘額占限額 " + input.marginUsagePct.toFixed(1) + "%（規則：≥30% 偏高、15–30% 中、<15% 低）");
   if (input.marginChange20Pct == null || !isFinite(input.marginChange20Pct))
@@ -1011,6 +1057,7 @@ if (typeof module !== "undefined" && module.exports) {
     institutionalSummary: institutionalSummary, revenueSeries: revenueSeries,
     epsSeries: epsSeries, fiveFactorScore: fiveFactorScore,
     backtestScore: backtestScore, dividendAdjustedReturn: dividendAdjustedReturn,
+    trailingYield: trailingYield, trailingYieldPercentile: trailingYieldPercentile,
     maxDrawdown: maxDrawdown, annualizedVol: annualizedVol, compareSeries: compareSeries,
     maStrategyBacktest: maStrategyBacktest, dcaSim: dcaSim, holdingAlerts: holdingAlerts,
     screenStock: screenStock, buildReport: buildReport, adjustForSplits: adjustForSplits,
@@ -1821,11 +1868,13 @@ if (typeof document !== "undefined") (function () {
       if (!p) return;
       totVol += r.volume; if (r.close > p.close) upVol += r.volume;
     });
+    var vy = valuationYield(rows, perLast, analysis.data.dividend);
     var five = fiveFactorScore({
       entryScore: entry ? entry.score : null,
       perPercentile: perLast && Number(perLast.PER) > 0
         ? percentileRank(perRows.map(function (r) { return Number(r.PER) > 0 ? Number(r.PER) : null; }), Number(perLast.PER)) : null,
-      yieldPercentile: perLast ? percentileRank(perRows.map(function (r) { return Number(r.dividend_yield); }), Number(perLast.dividend_yield)) : null,
+      yieldPercentile: perLast ? percentileRank(perRows.map(function (r) { return Number(r.dividend_yield); }), Number(perLast.dividend_yield))
+        : trailingYieldPercentile(rows, cashDivsFrom(analysis.data.dividend), 240),
       instNetRatio: instRatio,
       revenueYoY: rev.length ? rev[rev.length - 1].yoy : null,
       epsYoY: eps.length ? eps[eps.length - 1].yoy : null,
@@ -1862,16 +1911,21 @@ if (typeof document !== "undefined") (function () {
       '<div class="summary"><div class="box"><span>綜合（有資料面向平均）</span><b>' +
       (five.total == null ? "無資料" : five.total + " / 100") + "</b></div>" +
       Object.keys(five.factors).map(function (k) {
+        var na = five.factors[k] == null && k === "基本面" && isEtf(analysis.code);
         return '<div class="box"><span>' + k + "</span><b>" +
-          (five.factors[k] == null ? "無資料" : five.factors[k]) + "</b></div>";
+          (five.factors[k] == null ? (na ? "不適用" : "無資料") : five.factors[k]) + "</b>" +
+          (na ? "<span>ETF 無月營收／EPS</span>" : "") + "</div>";
       }).join("") + "</div>" +
       '<p class="note">點任一面向看它在看什麼、怎麼算：</p>' +
       FIVE_FACTOR_INFO.map(function (info) {
-        return explainItem(info, five.factors[info.key] == null ? "無資料" : five.factors[info.key] + " / 100 分");
+        var na2 = five.factors[info.key] == null && info.key === "基本面" && isEtf(analysis.code);
+        return explainItem(info, five.factors[info.key] == null
+          ? (na2 ? "不適用（ETF 無月營收／EPS）" : "無資料") : five.factors[info.key] + " / 100 分");
       }).join("") +
-      srcNote("算法：五面向等權（各 20%）。技術面＝進場時機規則分數；估值面＝本益比近一年百分位（越低越高分，權重 0.7）＋殖利率百分位（0.3）；" +
+      srcNote("算法：五面向等權（各 20%）。技術面＝進場時機規則分數；估值面＝本益比近一年百分位（越低越高分，權重 0.7）＋殖利率百分位（0.3）" +
+        (vy.basis === "trailing12m" ? "；本檔無本益比資料（ETF 來源未提供），估值面只計殖利率（" + yieldBasisText(vy) + "，百分位以近一年逐日同口徑計算）" : "") + "；" +
         "法人面＝50＋近20日三大法人淨買超股數÷近20日總成交量×1000（夾 0–100）；基本面＝最新月營收年增率與最新季 EPS 年增率換算後平均；" +
-        "籌碼面＝近20日上漲日成交量占比×100。缺資料的面向顯示「無資料」，綜合分改以有資料面向平均（本次 " +
+        "籌碼面＝近20日上漲日成交量占比×100。缺資料的面向顯示「無資料」（ETF 基本面標「不適用」），綜合分改以有資料面向平均（本次 " +
         five.available + "/5 面向有資料）。此為規則模型，非買賣建議。") +
       (entry ? '<p>進場時機分數 <b>' + entry.score + " 分・" + entry.verdict + "</b>（" +
         esc(entry.date) + "），詳見「AI研判」分頁。</p>" : "<p>進場時機分數：無資料（歷史不足 65 個交易日）。</p>");
@@ -1983,7 +2037,7 @@ if (typeof document !== "undefined") (function () {
     if (st) { body.innerHTML = st; return; }
     var sum = institutionalSummary(analysis.data.inst);
     var days = sum.days.slice(-20);
-    if (!days.length) { body.innerHTML = '<p class="empty">無資料：FinMind 查無法人買賣超（ETF 或新上市股可能無此資料）。</p>'; return; }
+    if (!days.length) { body.innerHTML = '<p class="empty">無資料：FinMind 查無法人買賣超（新上市或來源未收錄）。</p>'; return; }
     var tot = function (k) { return days.reduce(function (a, d) { return a + d[k]; }, 0); };
     body.innerHTML =
       "<h3>三大法人買賣超（近 " + days.length + " 個交易日，單位：張）</h3>" +
@@ -2020,7 +2074,9 @@ if (typeof document !== "undefined") (function () {
               (r.yoy >= 0 ? "+" : "") + r.yoy.toFixed(1) + "%</span>") + "</td></tr>";
         }).join("") + "</tbody></table></div>";
     } else if (!analysis.errors.revenue)
-      html += '<p class="empty">月營收：無資料（ETF 無月營收，或 FinMind 未收錄）。</p>';
+      html += isEtf(analysis.code)
+        ? '<p class="empty">月營收：不適用（ETF 無月營收，FinMind 該資料集對 ETF 回 0 列）。</p>'
+        : '<p class="empty">月營收：無資料（FinMind 未收錄）。</p>';
     if (analysis.errors.fin) html += '<p class="note">財報載入失敗：' + esc(analysis.errors.fin) +
       ' <button class="btn small" data-retry="fin">重試</button></p>';
     if (eps.length) {
@@ -2033,7 +2089,26 @@ if (typeof document !== "undefined") (function () {
               (r.yoy >= 0 ? "+" : "") + r.yoy.toFixed(1) + "%</span>") + "</td></tr>";
         }).join("") + "</tbody></table></div>";
     } else if (!analysis.errors.fin)
-      html += '<p class="empty">EPS：無資料（ETF 無 EPS，或 FinMind 未收錄）。</p>';
+      html += isEtf(analysis.code)
+        ? '<p class="empty">EPS：不適用（ETF 無單一公司 EPS，FinMind 財報資料集對 ETF 回 0 列）。</p>'
+        : '<p class="empty">EPS：無資料（FinMind 未收錄）。</p>';
+    // ETF 改顯示配息紀錄（基本面替代資訊）
+    if (isEtf(analysis.code) && analysis.data.dividend) {
+      var divs = cashDivsFrom(analysis.data.dividend).slice()
+        .sort(function (a, b) { return a.exDate < b.exDate ? 1 : -1; });
+      var prow = priceRows(), plast = prow[prow.length - 1];
+      var vyF = plast ? valuationYield(prow, null, analysis.data.dividend) : null;
+      html += "<h3>現金配息紀錄（近 " + divs.length + " 次）</h3>";
+      if (vyF && vyF.yieldPct != null)
+        html += '<p>近12個月殖利率 <b>' + vyF.yieldPct.toFixed(2) + "%</b>（" + yieldBasisText(vyF) + "）。</p>";
+      else if (!divs.length)
+        html += '<p class="empty">近12個月無現金配息紀錄（殖利率 0%，或新上市尚未配息）。</p>';
+      if (divs.length)
+        html += '<div class="tablewrap"><table class="tbl"><thead><tr><th>除息日</th><th>每股配息（元）</th></tr></thead><tbody>' +
+          divs.slice(0, 12).map(function (d) {
+            return "<tr><td>" + esc(d.exDate) + "</td><td>" + fmt(d.amount, 2) + "</td></tr>";
+          }).join("") + "</tbody></table></div>";
+    }
     html += srcNote("來源：FinMind TaiwanStockMonthRevenue／TaiwanStockFinancialStatements（EPS 為基本每股盈餘）。年增率與去年同期比較，缺去年資料時顯示無資料。");
     body.innerHTML = html;
     if (rev.length) drawLineChart($("revChart"),
@@ -2046,21 +2121,56 @@ if (typeof document !== "undefined") (function () {
 
   /* ---- 財報估值 ---- */
   function renderValue(body) {
-    var st = panelState(["per"]);
+    var st = panelState(["per", "price", "dividend"]);
     if (st) { body.innerHTML = st; return; }
     var perRows = (analysis.data.per || []).slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; });
     var last = perRows[perRows.length - 1];
-    if (!last) { body.innerHTML = '<p class="empty">無資料：FinMind 查無本益比資料（ETF 無本益比）。</p>'; return; }
-    var pers = perRows.map(function (r) { return Number(r.PER) > 0 ? Number(r.PER) : null; });
-    var perPct = Number(last.PER) > 0 ? percentileRank(pers, Number(last.PER)) : null;
     var rows = priceRows(), yr = rows.slice(-240);
-    var pricePos = null;
+    var plast = rows[rows.length - 1];
+    var vy = valuationYield(rows, last, analysis.data.dividend);
+    var pricePos = null, rangeTxt = "";
     if (yr.length > 20) {
       var hi = Math.max.apply(null, yr.map(function (r) { return r.close; }));
       var lo = Math.min.apply(null, yr.map(function (r) { return r.close; }));
       pricePos = hi > lo ? (yr[yr.length - 1].close - lo) / (hi - lo) * 100 : null;
-      var rangeTxt = fmt(lo) + " – " + fmt(hi);
+      rangeTxt = fmt(lo) + " – " + fmt(hi);
     }
+    var etf = isEtf(analysis.code);
+    if (!last) {
+      // ETF（或個股缺 PER）：PER/PBR 標不適用原因，殖利率以近12個月配息自算
+      var yPct = trailingYieldPercentile(rows, cashDivsFrom(analysis.data.dividend), 240);
+      var judge2 = vy.yieldPct == null ? "無配息資料，無法判讀殖利率"
+        : "近12個月殖利率 " + vy.yieldPct.toFixed(2) + "%" +
+          (yPct != null ? "，位在自己近一年逐日同口徑殖利率的 " + yPct.toFixed(0) + " 百分位" : "") +
+          (pricePos != null ? "；股價位在近一年區間 " + pricePos.toFixed(0) + "% 處" : "");
+      body.innerHTML =
+        "<h3>估值指標" + (plast ? "（股價 " + esc(plast.date) + "）" : "") + "</h3>" +
+        '<div class="summary">' +
+        '<div class="box"><span>本益比 PER</span><b>不適用</b><span>' +
+          (etf ? "ETF 無單一公司本益比，FinMind TaiwanStockPER 對 ETF 回 0 列" : "FinMind 查無本益比資料") + "</span></div>" +
+        '<div class="box"><span>股價淨值比 PBR</span><b>不適用</b><span>' +
+          (etf ? "ETF 淨值／折溢價 FinMind 免費版無資料集，不以推測值冒充" : "FinMind 查無股價淨值比資料") + "</span></div>" +
+        '<div class="box"><span>殖利率（近12個月）</span><b>' +
+          (vy.yieldPct == null ? "無配息紀錄" : vy.yieldPct.toFixed(2) + "%") + "</b><span>" +
+          esc(yieldBasisText(vy) || "近12個月無現金配息") + "</span></div>" +
+        (yPct != null ? '<div class="box"><span>殖利率近一年百分位</span><b>' + yPct.toFixed(0) + "%</b></div>" : "") +
+        (pricePos != null ? '<div class="box"><span>股價近一年區間位置</span><b>' + pricePos.toFixed(0) +
+          "%</b><span>區間 " + rangeTxt + "</span></div>" : "") +
+        "</div>" +
+        (vy.ty && vy.ty.divs.length
+          ? '<div class="tablewrap"><table class="tbl"><thead><tr><th>除息日</th><th>每股配息（元）</th></tr></thead><tbody>' +
+            vy.ty.divs.slice().reverse().map(function (d) {
+              return "<tr><td>" + esc(d.exDate) + "</td><td>" + fmt(d.amount, 2) + "</td></tr>";
+            }).join("") + "</tbody></table></div>"
+          : "") +
+        "<p><b>規則判讀：</b>" + esc(judge2) + "。</p>" +
+        srcNote("來源：FinMind TaiwanStockDividend（現金配息）與 TaiwanStockPrice（收盤價）。" +
+          "殖利率口徑：除息日在近12個月內的現金配息合計÷最新收盤價，未年化、非未來配息保證；" +
+          "配息歷史未滿一年者已標明。判讀僅依百分位規則，非買賣建議。");
+      return;
+    }
+    var pers = perRows.map(function (r) { return Number(r.PER) > 0 ? Number(r.PER) : null; });
+    var perPct = Number(last.PER) > 0 ? percentileRank(pers, Number(last.PER)) : null;
     var judge = "無資料，無法判讀";
     if (perPct != null) {
       judge = perPct <= 25 ? "本益比位在近一年相對低檔" :
@@ -2073,15 +2183,15 @@ if (typeof document !== "undefined") (function () {
     body.innerHTML =
       "<h3>估值指標（" + esc(last.date) + "，FinMind）</h3>" +
       '<div class="summary">' +
-      '<div class="box"><span>本益比 PER</span><b>' + (Number(last.PER) > 0 ? fmt(Number(last.PER), 2) : "無資料") + "</b></div>" +
-      '<div class="box"><span>股價淨值比 PBR</span><b>' + fmt(Number(last.PBR), 2) + "</b></div>" +
+      '<div class="box"><span>本益比 PER</span><b>' + (Number(last.PER) > 0 ? fmt(Number(last.PER), 2) : "無資料（來源未提供）") + "</b></div>" +
+      '<div class="box"><span>股價淨值比 PBR</span><b>' + (Number(last.PBR) > 0 ? fmt(Number(last.PBR), 2) : "無資料（來源未提供）") + "</b></div>" +
       '<div class="box"><span>殖利率</span><b>' + fmt(Number(last.dividend_yield), 2) + "%</b></div>" +
       '<div class="box"><span>PER 近一年百分位</span><b>' + (perPct == null ? "無資料" : perPct.toFixed(0) + "%") + "</b></div>" +
       (pricePos != null ? '<div class="box"><span>股價近一年區間位置</span><b>' + pricePos.toFixed(0) +
         "%</b><span>區間 " + rangeTxt + "</span></div>" : "") +
       "</div>" +
       '<canvas class="chart" id="perChart"></canvas>' + legend([["本益比", "#0e6ba8"]]) +
-      '<p><b>規則判讀：</b>' + esc(judge) + "。</p>" +
+      "<p><b>規則判讀：</b>" + esc(judge) + "。</p>" +
       srcNote("來源：FinMind TaiwanStockPER（本益比／股價淨值比／殖利率，可能較股價晚一至數日，以上標示其資料日期）。" +
         "判讀僅依百分位規則，不考慮成長性與同業比較，非買賣建議。");
     drawLineChart($("perChart"), [{ data: pers, color: "#0e6ba8" }],
@@ -2129,13 +2239,25 @@ if (typeof document !== "undefined") (function () {
         }).catch(function (e) { entry.error = e.message; })
         .then(function () {
           if (!withValuation || analysis.peerFetch.cancel) return;
+          if (isEtf(c)) {
+            // ETF：PER 資料集回 0 列，殖利率以近12個月配息÷收盤自算
+            entry.per = null;
+            return fetchDataset("TaiwanStockDividend", c, daysAgo(900)).then(function (rows) {
+              var vy = entry.close != null
+                ? trailingYield(cashDivsFrom(rows), entry.close, entry.date || todayStr(), null) : null;
+              entry.yieldPct = vy ? vy.yieldPct : null;
+              entry.yieldBasis = "trailing12m";
+              entry.perDate = entry.date || null;
+            }).catch(function () { entry.yieldPct = null; entry.yieldBasis = "trailing12m"; });
+          }
           return fetchDataset("TaiwanStockPER", c, daysAgo(60)).then(function (rows) {
             var r = rows.slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; });
             var last = r[r.length - 1];
             entry.per = last && Number(last.PER) > 0 ? Number(last.PER) : null;
             entry.yieldPct = last ? Number(last.dividend_yield) : null;
+            entry.yieldBasis = "per";
             entry.perDate = last ? last.date : null;
-          }).catch(function () { entry.per = null; entry.yieldPct = null; });
+          }).catch(function () { entry.per = null; entry.yieldPct = null; entry.yieldBasis = "per"; });
         }).then(function () {
           if (!withValuation || isEtf(c) || analysis.peerFetch.cancel) return;
           return fetchDataset("TaiwanStockMonthRevenue", c, daysAgo(800)).then(function (rows) {
@@ -2254,11 +2376,12 @@ if (typeof document !== "undefined") (function () {
     var perRows = (analysis.data.per || []).slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; });
     var perLast = perRows[perRows.length - 1];
     var rev = analysis.data.revenue ? revenueSeries(analysis.data.revenue, 13) : [];
+    var vy = valuationYield(rows, perLast, analysis.data.dividend);
     return {
       changePct: last && last.spread != null && last.close - last.spread > 0
         ? last.spread / (last.close - last.spread) * 100 : null,
       per: perLast && Number(perLast.PER) > 0 ? Number(perLast.PER) : null,
-      yieldPct: perLast ? Number(perLast.dividend_yield) : null,
+      yieldPct: vy.yieldPct, yieldBasis: vy.basis,
       revYoy: rev.length ? rev[rev.length - 1].yoy : null
     };
   }
@@ -2278,21 +2401,24 @@ if (typeof document !== "undefined") (function () {
     var html = "<h3>" + esc(title) + "</h3>";
     if (cand.kind === "etf")
       html += '<p class="note">ETF 無單一產業分類，改與同類型 ETF 比較（分類依據：' + esc(cand.basis) +
-        "，名稱推定）。規模／淨值資料集 FinMind 免費版查不到，規模欄無資料。</p>";
+        "，名稱推定）。規模／淨值／折溢價 FinMind 免費版無資料集，規模欄標不適用；PER 對 ETF 不適用，殖利率以近12個月現金配息合計÷收盤價計算。</p>";
     html += peerFetchControls(cand.codes, 15, true, "抓取同類估值樣本（漲跌／PER／殖利率" +
       (cand.kind === "etf" ? "" : "／營收年增") + "）");
     html += '<div class="tablewrap"><table class="tbl"><thead><tr><th>指標</th><th>本檔</th>' +
       "<th>同類中位數（已抓樣本）</th></tr></thead><tbody>" +
       "<tr><td>漲跌幅</td><td>" + cell(self.changePct, "%") + "</td><td>" + cell(med.changePct, "%") + "</td></tr>" +
-      "<tr><td>本益比 PER</td><td>" + cell(self.per) + "</td><td>" + cell(med.per) + "</td></tr>" +
-      "<tr><td>殖利率</td><td>" + cell(self.yieldPct, "%") + "</td><td>" + cell(med.yieldPct, "%") + "</td></tr>" +
       (cand.kind === "etf"
-        ? "<tr><td>規模</td><td>無資料</td><td>無資料</td></tr>"
+        ? "<tr><td>本益比 PER</td><td>不適用（ETF 無單一公司本益比）</td><td>不適用</td></tr>"
+        : "<tr><td>本益比 PER</td><td>" + cell(self.per) + "</td><td>" + cell(med.per) + "</td></tr>") +
+      "<tr><td>殖利率" + (cand.kind === "etf" ? "（近12個月配息÷收盤）" : "") + "</td><td>" +
+        cell(self.yieldPct, "%") + "</td><td>" + cell(med.yieldPct, "%") + "</td></tr>" +
+      (cand.kind === "etf"
+        ? "<tr><td>規模</td><td>不適用（免費版無規模／淨值資料集）</td><td>不適用</td></tr>"
         : "<tr><td>月營收年增率</td><td>" + cell(self.revYoy, "%", 1) + "</td><td>" + cell(med.revYoy, "%", 1) + "</td></tr>") +
       "</tbody></table></div>" +
       '<p class="note">中位數樣本：已抓 ' + fetched.length + " / 同類共 " + cand.codes.length +
       " 檔（上限 15 檔，優先自選／持股內同類、其餘依代號排序），是樣本中位數、不是全產業中位數；" +
-      "個別指標缺資料者不計入該指標中位數。PER／殖利率為 FinMind TaiwanStockPER（ETF 多無此資料，顯示無資料）。</p>" +
+      "個別指標缺資料者不計入該指標中位數。個股 PER／殖利率為 FinMind TaiwanStockPER；ETF 該資料集回 0 列，殖利率改以 TaiwanStockDividend 近12個月配息自算（未年化）。</p>" +
       srcNote("產業分類來源：FinMind TaiwanStockInfo" + (secFetchedDate ? "（" + esc(secFetchedDate) + "）" : "") +
         (secStaleNote ? "；" + esc(secStaleNote) : "") + "。");
     body.innerHTML = html;
@@ -2329,7 +2455,7 @@ if (typeof document !== "undefined") (function () {
       (mg ? fmt(mg.shortBalanceLots, 0) + " 張" : "無資料") + "</b></div></div>";
     if (analysis.errors.margin) html += '<p class="note">融資融券載入失敗：' + esc(analysis.errors.margin) +
       ' <button class="btn small" data-retry="margin">重試</button></p>';
-    else if (!mg) html += '<p class="empty">融資融券：無資料（ETF 無融資融券，或 FinMind 未收錄）。</p>';
+    else if (!mg) html += '<p class="empty">融資融券：無資料（FinMind 未收錄或該檔無融資融券）。</p>';
     if (mg && mg.series.length > 1)
       html += '<canvas class="chart" id="marginChart"></canvas>' +
         legend([["融資餘額（張）", "#c2410c"], ["融券餘額（張）", "#0e6ba8"]]);
@@ -2512,6 +2638,24 @@ if (typeof document !== "undefined") (function () {
     }).filter(function (d) { return d.exDate && d.amount > 0; });
   }
   function isEtf(code) { return isEtfEntry(securities[code], code); }
+  /* 殖利率：優先 FinMind TaiwanStockPER 的 dividend_yield（個股）；
+     ETF 該資料集回 0 列，改以近12個月現金配息合計÷收盤價自算（口徑明標）。 */
+  function valuationYield(rows, perLast, dividendData) {
+    if (perLast && isFinite(Number(perLast.dividend_yield)))
+      return { yieldPct: Number(perLast.dividend_yield), basis: "per", ty: null };
+    if (!rows || !rows.length || !dividendData) return { yieldPct: null, basis: null, ty: null };
+    var last = rows[rows.length - 1];
+    var ty = trailingYield(cashDivsFrom(dividendData), last.close, last.date, rows[0].date);
+    return { yieldPct: ty ? ty.yieldPct : null, basis: ty ? "trailing12m" : null, ty: ty };
+  }
+  function yieldBasisText(vy) {
+    if (!vy || vy.yieldPct == null) return "";
+    if (vy.basis === "per") return "FinMind TaiwanStockPER 殖利率";
+    var ty = vy.ty;
+    return "近12個月現金配息合計 " + fmt(ty.total, 2) + " 元（" + ty.count + " 次，除息日 " +
+      ty.from + " 之後至 " + ty.to + "）÷收盤價" +
+      (ty.partial ? "；配息歷史未滿一年（首次配息 " + (ty.firstExDate || "—") + "），未年化" : "");
+  }
   function resolveOrPick(input, resultEl, retry) {
     var r = resolveInput(input.value);
     if (!r) { resultEl.innerHTML = '<p class="empty">找不到「' + esc(input.value) + '」。請確認代號／名稱（名稱表載入後可用名稱搜尋）。</p>'; return null; }
@@ -2553,18 +2697,20 @@ if (typeof document !== "undefined") (function () {
       entryScore: entry ? entry.score : null,
       perPercentile: perLast && Number(perLast.PER) > 0
         ? percentileRank(perRows.map(function (r) { return Number(r.PER) > 0 ? Number(r.PER) : null; }), Number(perLast.PER)) : null,
-      yieldPercentile: perLast ? percentileRank(perRows.map(function (r) { return Number(r.dividend_yield); }), Number(perLast.dividend_yield)) : null,
+      yieldPercentile: perLast ? percentileRank(perRows.map(function (r) { return Number(r.dividend_yield); }), Number(perLast.dividend_yield))
+        : trailingYieldPercentile(rows, cashDivsFrom(ds.dividend), 240),
       instNetRatio: inst20.length && vol20
         ? inst20.reduce(function (a, d) { return a + d.total; }, 0) / vol20 : null,
       revenueYoY: rev.length ? rev[rev.length - 1].yoy : null,
       epsYoY: eps.length ? eps[eps.length - 1].yoy : null,
       upVolumeShare: totVol ? upVol / totVol : null
     });
-    return { entry: entry, five: five, perLast: perLast, inst20: inst20, rev: rev };
+    return { entry: entry, five: five, perLast: perLast, inst20: inst20, rev: rev,
+      vy: valuationYield(rows, perLast, ds.dividend) };
   }
   function fetchCompareData(code) {
     var cached = loadAnalysisCache(code);
-    var keys = ["price", "per", "inst", "revenue", "fin", "split"];
+    var keys = ["price", "per", "inst", "revenue", "fin", "dividend", "split"];
     var ds = {}, errors = {};
     var chain = Promise.resolve();
     keys.forEach(function (k) {
@@ -2584,7 +2730,7 @@ if (typeof document !== "undefined") (function () {
     var el = $("compareResult");
     var a = resolveOrPick($("cmpInputA"), el, runCompare); if (!a) return;
     var b = resolveOrPick($("cmpInputB"), el, runCompare); if (!b) return;
-    el.innerHTML = '<p class="empty">載入中（FinMind，兩檔各 6 個資料集）…</p>';
+    el.innerHTML = '<p class="empty">載入中（FinMind，兩檔各 7 個資料集）…</p>';
     redrawFns = [];
     fetchCompareData(a).then(function (ra) {
       return fetchCompareData(b).then(function (rb) { return [ra, rb]; });
@@ -2609,8 +2755,17 @@ if (typeof document !== "undefined") (function () {
       }
       function perCell(x, field, suffix) {
         var p = x.f && x.f.perLast;
-        if (!p || !(Number(p[field]) > 0)) return "無資料";
+        if (!p || !(Number(p[field]) > 0))
+          return isEtf(x.code) ? "不適用（ETF 無單一公司" + (field === "PER" ? "本益比" : "股價淨值比") + "）"
+            : "無資料（來源未提供）";
         return fmt(Number(p[field]), 2) + (suffix || "");
+      }
+      function yieldCell(x) {
+        var vy = x.f && x.f.vy;
+        if (!vy || vy.yieldPct == null) return "無配息紀錄（近12個月）";
+        return fmt(vy.yieldPct, 2) + "%" +
+          (vy.basis === "trailing12m" ? "（近12月配息 " + fmt(vy.ty.total, 2) + " 元÷收盤" +
+            (vy.ty.partial ? "，配息歷史未滿一年未年化" : "") + "）" : "");
       }
       var rowsHtml = [
         ["期間報酬（未含息）", function (x, s) { return pctTxt(s.ret, 1); }],
@@ -2618,10 +2773,11 @@ if (typeof document !== "undefined") (function () {
         ["最大回撤", function (x, s) { return pctTxt(s.mdd, 1); }],
         ["本益比 PER", function (x) { return perCell(x, "PER"); }],
         ["股價淨值比 PBR", function (x) { return perCell(x, "PBR"); }],
-        ["殖利率", function (x) { return perCell(x, "dividend_yield", "%"); }],
+        ["殖利率", function (x) { return yieldCell(x); }],
         ["最新月營收年增率", function (x) {
           var r = x.f && x.f.rev.length ? x.f.rev[x.f.rev.length - 1] : null;
-          return r && r.yoy != null ? pctTxt(r.yoy / 100, 1) + "（" + r.year + "/" + r.month + "）" : "無資料";
+          if (r && r.yoy != null) return pctTxt(r.yoy / 100, 1) + "（" + r.year + "/" + r.month + "）";
+          return isEtf(x.code) ? "不適用（ETF 無月營收）" : "無資料（來源未提供）";
         }],
         ["近20日法人淨買超（張）", function (x) {
           if (!x.f || !x.f.inst20.length) return "無資料";
@@ -2654,7 +2810,7 @@ if (typeof document !== "undefined") (function () {
         esc(infos[0].code) + " " + esc(nameOf(infos[0].code)) + "</th><th>" +
         esc(infos[1].code) + " " + esc(nameOf(infos[1].code)) + "</th></tr></thead><tbody>" +
         rowsHtml + "</tbody></table></div>" +
-        srcNote("五面向與進場分數算法同個股分析頁（透明規則模型）；缺資料欄位顯示「無資料」（ETF 無本益比與月營收）。僅供參考、非買賣建議。");
+        srcNote("五面向與進場分數算法同個股分析頁（透明規則模型）；ETF 本益比／淨值比／月營收標「不適用」並註明原因，殖利率以近12個月現金配息合計÷收盤價計算（未年化，配息歷史未滿一年者標明）。僅供參考、非買賣建議。");
       drawLineChart($("cmpChart"), [
         { data: cmp.a.normalized, color: "#c62828", width: 2 },
         { data: cmp.b.normalized, color: "#2563eb", width: 2 }
