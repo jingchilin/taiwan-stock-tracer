@@ -33,6 +33,7 @@
   <button type="button" data-tab="backtest" class="tab">回測試算</button>
   <button type="button" data-tab="alerts" class="tab">持倉警示</button>
   <button type="button" data-tab="screen" class="tab">自選選股</button>
+  <button type="button" data-tab="predict" class="tab">漲跌預測</button>
   <button type="button" data-tab="report" class="tab">任務報告</button>
   <button type="button" data-tab="data" class="tab">匯出／匯入</button>
 </nav>
@@ -200,6 +201,17 @@
     <div id="screenResult"></div>
   </section>
 
+  <!-- 漲跌預測 -->
+  <section id="tab-predict" class="panel">
+    <div class="row wrap gap">
+      <button id="predRun" class="btn primary" type="button">立即更新（依目前時點）</button>
+      <button id="predCancel" class="btn" type="button" hidden>取消</button>
+    </div>
+    <p class="note">自選股（全部組合去重）未來 1／5／10／20 個交易日的上漲機率與方向（≥55% 偏多、≤45% 偏空、其餘中性），透明規則模型、公式寫在下方。逐檔抓價格＋法人（每檔約 2 個 FinMind 請求，當日分析快取可重用），另抓台指期夜盤、美股三大指數與加權指數共約 5 個請求。<b>靜態 PWA 無背景排程：07:10／16:00／21:00 三時點只在你開啟 app 時依當下時間自動抓對應版本，瀏覽器關閉時不會抓取</b>（Muse 版股海明燈有伺服器排程，此為兩版差異）。</p>
+    <div id="predProgress"></div>
+    <div id="predResult"><p class="empty">尚未計算。</p></div>
+  </section>
+
   <!-- 任務報告 -->
   <section id="tab-report" class="panel">
     <div class="row wrap gap">
@@ -238,7 +250,7 @@
 </main>
 
 <footer>
-  <p>Taiwan Stock Tracer v0.4.2・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
+  <p>Taiwan Stock Tracer v0.5.0・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
 </footer>
 
 <script src="app.js"></script>
