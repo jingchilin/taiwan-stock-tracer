@@ -1,11 +1,11 @@
 "use strict";
-/* Taiwan Stock Tracer v0.5.6 — 純前端，個人資料只存 localStorage。
+/* Taiwan Stock Tracer v0.5.7 — 純前端，個人資料只存 localStorage。
    純函式（匯出/匯入/分數）與 DOM 分離，方便 node 測試 round-trip。 */
 
 /* ================= 純函式區（可被 node require 測試） ================= */
 
 var SCHEMA_VERSION = 1;
-var APP_VERSION = "0.5.6";
+var APP_VERSION = "0.5.7";
 /* 版本守門（v0.5.1）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
    造成新舊殼混搭，按鈕綁不到 handler）時，自動 reload 一次；已 reload 過仍不一致
    則顯示警告，不無限 reload。回傳 "ok" | "reload" | "warn"。 */
@@ -1291,6 +1291,205 @@ function evaluatePredictionSnapshots(snaps, priceByCode) {
   return out;
 }
 
+/* ---------- v0.5.7 AI研判匯出（Markdown 純函式） ----------
+   data 由 AI研判頁面以同一份計算結果組裝（entry/pred/backtests 皆頁面同源，不另算）：
+   {code, name, market, industry, baseDate, close, exportedAt,
+    entry:{score, verdict, parts, bias, rsi},
+    factors:{rsPp, instNetRatio5, overnightPct, snapshotLabel},
+    pred:{1:{prob,dir},...60}, predBacktest:backtestPrediction 結果或 null,
+    scoreBacktest:backtestScore 結果或 null,
+    sources:{priceDate, instDate, indexDate, snapshotLabel}}
+   匯出內容不含自選/持股等個人資料。 */
+function aiExportFilename(code, name, stampStr) {
+  var safeName = String(name || "").replace(/[\\/:*?"<>|\s]+/g, "");
+  return String(code || "") + (safeName ? "_" + safeName : "") +
+    "_AI研判_" + stampStr + ".md";
+}
+function buildAiExportMarkdown(data) {
+  data = data || {};
+  var entry = data.entry || {};
+  var factors = data.factors || {};
+  var sources = data.sources || {};
+  function num(v, digits) {
+    return v == null || !isFinite(v) ? "無資料" : Number(v).toFixed(digits == null ? 1 : digits);
+  }
+  function signed(v, digits, unit) {
+    return v == null || !isFinite(v) ? "無資料"
+      : (v >= 0 ? "+" : "") + Number(v).toFixed(digits) + (unit || "");
+  }
+  function retPct(v) {
+    return v == null || !isFinite(v) ? "無資料"
+      : (v >= 0 ? "+" : "") + (v * 100).toFixed(2) + "%";
+  }
+  function verdictOf(b) {
+    if (!b || b.hitRate == null || b.baseRate == null) return "無資料";
+    var beats = b.beatsBase != null ? b.beatsBase : b.hitRate > b.baseRate;
+    return beats ? "優於基準" : "**無優勢**";
+  }
+  var L = [];
+  L.push("# " + (data.code || "") + (data.name ? " " + data.name : "") + " AI研判");
+  L.push("");
+  L.push("- 匯出時間：" + (data.exportedAt || "無資料") + "（Taiwan Stock Tracer v" + APP_VERSION + "）");
+  L.push("- 基準日：" + (data.baseDate || "無資料") + "（盤後資料，非即時行情）");
+  L.push("- 收盤價：" + (data.close == null || !isFinite(data.close) ? "無資料"
+    : String(Math.round(data.close * 100) / 100)) + " 元");
+  if (data.market || data.industry)
+    L.push("- 市場／產業：" + [data.market, data.industry].filter(Boolean).join("・"));
+  L.push("");
+  L.push("## 進場時機分數");
+  L.push("");
+  var band = entry.score != null ? scoreBandOf(entry.score) : null;
+  L.push("**" + (entry.score == null ? "無資料" : entry.score + " 分") + "・" +
+    (entry.verdict || "無資料") + "**" + (band ? "（" + band.desc + "）" : ""));
+  L.push("");
+  L.push("判讀區間：≥65 分偏多、45–64 分觀望、<45 分偏弱。月線乖離 " +
+    signed(entry.bias, 1, "%") + "、RSI " + num(entry.rsi, 1) + "。");
+  L.push("");
+  L.push("| 組成 | 得分 | 配分 | 說明 |");
+  L.push("|---|---|---|---|");
+  SCORE_PART_INFO.forEach(function (info) {
+    var v = entry.parts ? entry.parts[info.key] : null;
+    var cur = v == null ? "無資料" : (v > 0 ? "+" : "") + v + " 分";
+    if (info.key === "月線乖離" && entry.bias != null)
+      cur += "（乖離 " + signed(entry.bias, 1, "%") + "）";
+    if (info.key === "RSI" && entry.rsi != null)
+      cur += "（RSI " + num(entry.rsi, 1) + "）";
+    var range = info.min < 0 ? info.min + "～0 分（扣分項）" : "滿分 " + info.max + " 分";
+    L.push("| " + info.key + " | " + cur + " | " + range + " | " + info.what + " |");
+  });
+  L.push("");
+  L.push("給分規則：");
+  SCORE_PART_INFO.forEach(function (info) {
+    L.push("- " + info.key + "：" + info.rules.join("；"));
+  });
+  L.push("");
+  L.push("## 未來漲跌預測（五天期）");
+  L.push("");
+  L.push("因子值：進場分數 " + (entry.score == null ? "無資料" : entry.score) +
+    "；相對強度 " + (factors.rsPp == null
+      ? "無資料（尚無預測快照的加權指數）"
+      : signed(factors.rsPp, 1, " 個百分點") + "（近20日 vs 加權指數）") +
+    "；法人近5日淨買超占量 " + (factors.instNetRatio5 == null ? "無資料"
+      : signed(factors.instNetRatio5 * 100, 2, "%")) +
+    "；隔夜因子 " + (factors.overnightPct == null
+      ? "無資料（尚無夜盤/美股快照）"
+      : signed(factors.overnightPct, 2, "%") +
+        (factors.snapshotLabel ? "（快照 " + factors.snapshotLabel + "）" : "")) + "。");
+  L.push("");
+  L.push("| 天期 | 上漲機率 | 方向 | 回測命中率 | 永遠猜漲基準 | 判定次數 | 中性 | 判定結果 |");
+  L.push("|---|---|---|---|---|---|---|---|");
+  var pbt = data.predBacktest;
+  PRED_HORIZONS_AI.forEach(function (h) {
+    var p = data.pred ? data.pred[h] : null;
+    var b = pbt && pbt.horizons ? pbt.horizons[h] : null;
+    L.push("| " + h + " 個交易日" + (h === 60 ? "（約一季）" : "") + " | " +
+      (p ? p.prob.toFixed(0) + "%" : "無資料") + " | " + (p ? p.dir : "無資料") + " | " +
+      (b ? num(b.hitRate, 1) + (b.hitRate == null ? "" : "%") : "無資料") + " | " +
+      (b ? num(b.baseRate, 1) + (b.baseRate == null ? "" : "%") : "無資料") + " | " +
+      (b ? b.judged : "無資料") + " | " + (b ? b.neutral : "無資料") + " | " +
+      verdictOf(b) + " |");
+  });
+  L.push("");
+  if (pbt) {
+    L.push("預測回測期間：" + pbt.from + " – " + pbt.to +
+      "（訊號日）。逐日只用當日以前資料，只含進場分數＋相對強度" +
+      "（法人／隔夜無歷史序列，與即時預測口徑不同）；命中定義為偏多且之後報酬 > 0、" +
+      "或偏空且報酬 < 0（未含息），中性不計命中率分母、另外列。" +
+      "逐日重疊樣本使有效獨立樣本少於判定次數，60 日重疊尤其嚴重，命中率僅供參考。");
+    var weak = PRED_HORIZONS_AI.filter(function (h) {
+      var b = pbt.horizons[h];
+      return b && b.hitRate != null && b.baseRate != null && b.hitRate <= b.baseRate;
+    });
+    if (weak.length)
+      L.push("");
+    if (weak.length)
+      L.push("**注意：" + weak.join("、") +
+        " 日天期回測命中率未優於「永遠猜漲」基準，此天期預測無優勢，請勿依賴。**");
+  } else {
+    L.push("預測回測：無資料（歷史不足）。");
+  }
+  L.push("");
+  L.push("## 進場時機回測摘要");
+  L.push("");
+  var sbt = data.scoreBacktest;
+  if (!sbt) {
+    L.push("無資料（歷史不足）。");
+  } else {
+    L.push("回測期間（訊號日）：" + sbt.from + " – " + sbt.to +
+      "。偏多訊號（≥65 分）已到期 " + sbt.signals + " 次，20 日後正確 " + sbt.correct +
+      "／錯誤 " + sbt.wrong + "，訊號命中率 " + num(sbt.hitRate, 1) +
+      (sbt.hitRate == null ? "" : "%") + "；對照組「任一天買入」命中率 " +
+      num(sbt.controlHitRate, 1) + "%。60 日命中率 " + num(sbt.hitRate60, 1) +
+      (sbt.hitRate60 == null ? "" : "%") + "（已到期 " + sbt.signals60 +
+      " 次、未到期 " + sbt.pending60 + " 次，正確 " + sbt.correct60 + "／錯誤 " +
+      sbt.wrong60 + "），對照組 60 日命中率 " + num(sbt.controlHitRate60, 1) +
+      (sbt.controlHitRate60 == null ? "" : "%") + "。");
+    if (sbt.hitRate != null && sbt.hitRate <= sbt.controlHitRate) {
+      L.push("");
+      L.push("**注意：訊號命中率未優於「任一天買入」對照組（" + sbt.hitRate.toFixed(1) +
+        "% vs " + sbt.controlHitRate.toFixed(1) +
+        "%），此分數在此期間沒有展現預測優勢（無優勢），請勿單獨依賴。**");
+    }
+    if (sbt.hitRate60 != null && sbt.controlHitRate60 != null &&
+        sbt.hitRate60 <= sbt.controlHitRate60) {
+      L.push("");
+      L.push("**60 日命中率同樣未優於對照組（" + sbt.hitRate60.toFixed(1) + "% vs " +
+        sbt.controlHitRate60.toFixed(1) + "%），長期持有口徑也沒有展現預測優勢（無優勢）。**");
+    }
+    L.push("");
+    L.push("| 訊號後 | 平均報酬（未含息） |");
+    L.push("|---|---|");
+    [["5 個交易日", sbt.avg5], ["10 個交易日", sbt.avg10],
+     ["20 個交易日", sbt.avg20], ["60 個交易日（約一季，長期持有）", sbt.avg60],
+     ["對照組 20 日（任一天）", sbt.controlAvg20],
+     ["對照組 60 日（任一天）", sbt.controlAvg60]].forEach(function (x) {
+      L.push("| " + x[0] + " | " + retPct(x[1]) + " |");
+    });
+    L.push("");
+    L.push("正確定義為訊號後 20 個交易日報酬 > 0（60 日同口徑），未含息、未扣交易成本；" +
+      "未到期訊號不計入該持有期統計。每個交易日只用當日以前資料算分（無未來函數）。");
+  }
+  L.push("");
+  L.push("## 模型公式與權重");
+  L.push("");
+  L.push("進場分數（0–100）＝均線趨勢 30＋月線乖離 20＋RSI 20＋KD 15＋量能 15＋追高扣分" +
+    "（最多 -15），夾在 0–100；≥65 偏多、45–64 觀望、<45 偏弱。");
+  L.push("");
+  L.push("上漲機率 ＝ 50 ＋ 22 × tanh(z)，夾在 5–95%；機率 ≥55% 偏多、≤45% 偏空、其餘中性。");
+  L.push("");
+  L.push("z ＝ w分數×(進場分數-50)/50 ＋ wRS×clamp(相對強度百分點/10, -1, 1) ＋ " +
+    "w法人×clamp(法人近5日淨買超占量×20, -1, 1) ＋ w隔夜×clamp(隔夜因子%/2, -1, 1)。" +
+    "缺因子時該項以 0 計（因子值欄已標無資料）。");
+  L.push("");
+  L.push("| 天期 | w分數 | w相對強度 | w法人 | w隔夜 |");
+  L.push("|---|---|---|---|---|");
+  PRED_HORIZONS_AI.forEach(function (h) {
+    var w = PRED_WEIGHTS[h];
+    L.push("| " + h + " 個交易日 | " + w.score + " | " + w.rs + " | " +
+      w.inst + " | " + w.overnight + " |");
+  });
+  L.push("");
+  L.push("隔夜因子＝台指期夜盤漲跌%與美股三大指數平均漲跌%的平均（只有一邊有資料時用該邊）；" +
+    "隔夜權重隨天期遞減，20 日與 60 日不計隔夜。60 日權重比照 20 日趨勢延長。");
+  L.push("");
+  L.push("## 資料來源與限制");
+  L.push("");
+  L.push("- 價格／法人資料來源：FinMind 盤後資料。價格基準日 " +
+    (sources.priceDate || data.baseDate || "無資料") +
+    "；法人資料最新日 " + (sources.instDate || "無資料") +
+    "；加權指數（相對強度用）最新日 " + (sources.indexDate || "無資料") +
+    "；隔夜因子快照 " + (sources.snapshotLabel || "無資料") + "。");
+  L.push("- 每天數據都會變：本檔為匯出當下（基準日 " + (data.baseDate || "無資料") +
+    "）的研判快照，之後分數、機率與回測都會隨新資料更新，存檔僅供日後對照參考。");
+  L.push("- 回測為歷史逐日模擬，逐日重疊樣本使有效獨立樣本少於名目次數；" +
+    "回測報酬未含息、未扣交易成本，過去表現不保證未來。");
+  L.push("- 預測回測不含法人／隔夜因子（無歷史序列），與即時預測口徑不同；" +
+    "60 日回測受價格抓取範圍（近 900 天）限制，已到期樣本較少。");
+  L.push("- 本研判為透明規則模型，僅供參考、非投資建議、不給目標價、不保證獲利；" +
+    "請自行判斷並承擔投資風險。");
+  return L.join("\n") + "\n";
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     emptyState: emptyState, validateState: validateState,
@@ -1321,6 +1520,7 @@ if (typeof module !== "undefined" && module.exports) {
     predictionSlotFor: predictionSlotFor,
     prunePredictionSnapshots: prunePredictionSnapshots,
     evaluatePredictionSnapshots: evaluatePredictionSnapshots,
+    buildAiExportMarkdown: buildAiExportMarkdown, aiExportFilename: aiExportFilename,
     APP_VERSION: APP_VERSION, versionMismatchAction: versionMismatchAction,
     withTimeout: withTimeout
   };
@@ -2838,8 +3038,29 @@ if (typeof document !== "undefined") (function () {
               (x.r20 == null ? "尚未到期" : x.r20 > 0 ? "正確" : "錯誤") + "</td></tr>";
           }).join("") + "</tbody></table></div>" : "");
     }
+    var predCtx = predAiContext(rows, entry);
+    var lastRow = rows[rows.length - 1];
+    var exportData = {
+      code: analysis.code, name: nameOf(analysis.code),
+      market: securities[analysis.code] ? securities[analysis.code].market : "",
+      industry: securities[analysis.code] ? securities[analysis.code].industry : "",
+      baseDate: entry.date, close: lastRow ? lastRow.close : null,
+      entry: entry,
+      factors: { rsPp: predCtx.rsPp, instNetRatio5: predCtx.instRatio5,
+        overnightPct: predCtx.overnightPct, snapshotLabel: predCtx.snapshotLabel },
+      pred: predCtx.pred, predBacktest: predCtx.bt, scoreBacktest: bt,
+      sources: { priceDate: entry.date, instDate: predCtx.instDate,
+        indexDate: predCtx.indexDate, snapshotLabel: predCtx.snapshotLabel }
+    };
     body.innerHTML =
       "<h3>預測進場時機點（" + esc(entry.date) + "）</h3>" +
+      '<div class="actions" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">' +
+      '<button type="button" class="btn small" id="aiExportDownload">匯出研判（Markdown）</button>' +
+      '<button type="button" class="btn small" id="aiExportCopy">複製研判</button>' +
+      '<span class="note" id="aiExportStatus" role="status"></span></div>' +
+      '<div id="aiExportFallback" hidden><p class="note">複製失敗，請選取下方文字手動複製：</p>' +
+      '<textarea id="aiExportText" readonly rows="12" ' +
+      'style="width:100%;box-sizing:border-box;font-family:monospace"></textarea></div>' +
       '<div class="bigprice"><span class="price">' + entry.score + ' 分</span><span class="score ' +
       (entry.score >= 65 ? "good" : entry.score < 45 ? "weak" : "") + '">' + entry.verdict + "</span></div>" +
       bandExplain(entry.score) +
@@ -2848,30 +3069,87 @@ if (typeof document !== "undefined") (function () {
         entry.bias.toFixed(1) + "%、RSI " + entry.rsi.toFixed(1) + "）。≥65 偏多、45–64 觀望、<45 偏弱。" +
         "回測每個交易日只用當日以前資料算分（無未來函數），正確定義為之後 20 個交易日報酬 > 0（未含息、未扣交易成本），" +
         "60 日同口徑代表約一季長期持有，未到期訊號不計入。" +
-        "此為透明規則模型，非買賣建議、不保證獲利。") + predAiHtml(rows, entry) + btHtml;
+        "此為透明規則模型，非買賣建議、不保證獲利。") + predAiHtml(entry, predCtx) + btHtml;
     bindExplain(body);
+    bindAiExport(body, exportData);
+  }
+
+  /* AI研判匯出（v0.5.7）：下載 .md 或複製 Markdown，內容與頁面同源（exportData）。
+     每天數據會變，匯出檔含基準日與匯出時間，供存檔對照。 */
+  function aiExportNow() {
+    var d = new Date();
+    function p2(n) { return (n < 10 ? "0" : "") + n; }
+    var date = d.getFullYear() + "-" + p2(d.getMonth() + 1) + "-" + p2(d.getDate());
+    var time = p2(d.getHours()) + ":" + p2(d.getMinutes());
+    return { stamp: date.replace(/-/g, "") + "-" + time.replace(":", ""),
+      text: date + " " + time };
+  }
+  function bindAiExport(body, exportData) {
+    function build() {
+      var now = aiExportNow();
+      var data = Object.assign({}, exportData, { exportedAt: now.text });
+      return { markdown: buildAiExportMarkdown(data),
+        filename: aiExportFilename(exportData.code, exportData.name, now.stamp) };
+    }
+    var dl = body.querySelector("#aiExportDownload");
+    var cp = body.querySelector("#aiExportCopy");
+    var status = body.querySelector("#aiExportStatus");
+    if (dl) dl.addEventListener("click", function () {
+      var out = build();
+      download(out.filename, out.markdown, "text/markdown;charset=utf-8");
+      if (status) status.textContent = "已匯出 " + out.filename;
+    });
+    if (cp) cp.addEventListener("click", function () {
+      var out = build();
+      function showFallback() {
+        var box = body.querySelector("#aiExportFallback");
+        var ta = body.querySelector("#aiExportText");
+        if (box && ta) {
+          box.hidden = false;
+          ta.value = out.markdown;
+          ta.focus(); ta.select();
+        }
+        if (status) status.textContent = "複製失敗，請選取下方文字手動複製。";
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(out.markdown).then(function () {
+          if (status) status.textContent = "研判已複製到剪貼簿。";
+        }, showFallback);
+      } else showFallback();
+    });
   }
 
 
-  /* AI研判內單檔漲跌預測：法人用本頁資料，隔夜/指數用最近預測快照的市場因子 */
-  function predAiHtml(rows, entry) {
+  /* AI研判內單檔漲跌預測：法人用本頁資料，隔夜/指數用最近預測快照的市場因子。
+     context 一次算好，頁面呈現與 Markdown 匯出共用同一份數字（不另算）。 */
+  function predAiContext(rows, entry) {
     var snaps = loadPredSnapshots();
     var snap = snaps.length ? snaps[snaps.length - 1] : null;
     var market = snap && snap.market ? snap.market : null;
     var indexRows = market && market.indexCloses ? market.indexCloses : null;
     var rsPp = indexRows ? relativeStrengthPp(rows, indexRows, 20) : null;
-    var instRatio5 = null;
+    var instRatio5 = null, instDate = null;
     if (analysis.data.inst) {
       var sum = institutionalSummary(analysis.data.inst);
       var d5 = sum.days.slice(-5);
       var vol5 = rows.slice(-5).reduce(function (a, x) { return a + x.volume; }, 0);
       if (d5.length && vol5)
         instRatio5 = d5.reduce(function (a, d) { return a + d.total; }, 0) / vol5;
+      if (sum.days.length) instDate = sum.days[sum.days.length - 1].date;
     }
-    var pred = predictHorizons({ score: entry.score, rsPp: rsPp,
-      instNetRatio5: instRatio5,
-      overnightPct: market ? market.overnightPct : null }, PRED_HORIZONS_AI);
-    var bt = backtestPrediction(rows, indexRows, PRED_HORIZONS_AI);
+    var overnightPct = market ? market.overnightPct : null;
+    return {
+      pred: predictHorizons({ score: entry.score, rsPp: rsPp,
+        instNetRatio5: instRatio5, overnightPct: overnightPct }, PRED_HORIZONS_AI),
+      bt: backtestPrediction(rows, indexRows, PRED_HORIZONS_AI),
+      rsPp: rsPp, instRatio5: instRatio5, overnightPct: overnightPct,
+      snapshotLabel: snap ? snap.date + " " + snap.slot + " 版" : null,
+      instDate: instDate,
+      indexDate: indexRows && indexRows.length ? indexRows[indexRows.length - 1].date : null
+    };
+  }
+  function predAiHtml(entry, ctx) {
+    var pred = ctx.pred, bt = ctx.bt, rsPp = ctx.rsPp, instRatio5 = ctx.instRatio5;
     var html = "<h3>未來漲跌預測（基準日 " + esc(entry.date) + "）</h3>" +
       '<div class="tablewrap"><table class="tbl"><thead><tr><th>天期</th><th>上漲機率</th><th>方向</th>' +
       "<th>回測命中率</th><th>永遠猜漲基準</th><th>判定次數</th></tr></thead><tbody>" +
@@ -2892,10 +3170,10 @@ if (typeof document !== "undefined") (function () {
         : (rsPp >= 0 ? "+" : "") + rsPp.toFixed(1) + " 個百分點（近20日 vs 加權指數）") +
       "；法人近5日淨買超占量 " + (instRatio5 == null ? "無資料"
         : (instRatio5 * 100).toFixed(2) + "%") +
-      "；隔夜因子 " + (!market || market.overnightPct == null
+      "；隔夜因子 " + (ctx.overnightPct == null
         ? "無資料（尚無夜盤/美股快照）"
-        : (market.overnightPct >= 0 ? "+" : "") + market.overnightPct.toFixed(2) +
-          "%（快照 " + esc(snap.date) + " " + esc(snap.slot) + " 版）") + "。" +
+        : (ctx.overnightPct >= 0 ? "+" : "") + ctx.overnightPct.toFixed(2) +
+          "%（快照 " + esc(ctx.snapshotLabel) + "）") + "。" +
       (bt ? "回測期間 " + esc(bt.from) + " – " + esc(bt.to) +
         "，只含分數＋相對強度（法人/隔夜無歷史序列），中性不計命中率分母。" +
         "60 日回測受抓取範圍（價格近 900 天）限制，已到期樣本較少且逐日重疊嚴重（相鄰訊號共用大部分持有期），" +
