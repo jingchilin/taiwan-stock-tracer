@@ -5,7 +5,7 @@
 /* ================= 純函式區（可被 node require 測試） ================= */
 
 var SCHEMA_VERSION = 1;
-var APP_VERSION = "0.5.7";
+var APP_VERSION = "0.5.8";
 /* 版本守門（v0.5.1）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
    造成新舊殼混搭，按鈕綁不到 handler）時，自動 reload 一次；已 reload 過仍不一致
    則顯示警告，不無限 reload。回傳 "ok" | "reload" | "warn"。 */
@@ -1490,6 +1490,73 @@ function buildAiExportMarkdown(data) {
   return L.join("\n") + "\n";
 }
 
+/* ---------- v0.5.8 勾選批次匯出 AI研判（純函式） ----------
+   勾選狀態以 {code:true} map 表示；批次檔 = 目錄 + 逐檔章節，
+   每章內容即單檔 buildAiExportMarkdown（標題降一級納入批次檔層級），
+   失敗檔以章節明標原因，不默默略過。匯出不含持股。 */
+function predSelectionToggle(selected, code, checked) {
+  var out = Object.assign({}, selected || {});
+  if (checked) out[code] = true; else delete out[code];
+  return out;
+}
+function predSelectionAll(codes, checked) {
+  var out = {};
+  if (checked) (codes || []).forEach(function (c) { out[c] = true; });
+  return out;
+}
+function predSelectedCodes(codes, selected) {
+  return (codes || []).filter(function (c) { return !!(selected && selected[c]); });
+}
+function batchAiExportFilename(count, stampStr) {
+  return "AI研判批次匯出_" + count + "檔_" + stampStr + ".md";
+}
+/* items: [{code, name, data(buildAiExportMarkdown 入參) 或 markdown, error}]
+   meta: {exportedAt} */
+function buildBatchAiExportMarkdown(items, meta) {
+  items = items || [];
+  meta = meta || {};
+  var okCount = items.filter(function (x) { return x && !x.error; }).length;
+  var failCount = items.length - okCount;
+  var L = [];
+  L.push("# AI研判批次匯出（勾選 " + items.length + " 檔）");
+  L.push("");
+  L.push("- 匯出時間：" + (meta.exportedAt || "無資料") +
+    "（Taiwan Stock Tracer v" + APP_VERSION + "）");
+  L.push("- 內容：漲跌預測分頁勾選的 " + items.length + " 檔逐檔完整 AI研判" +
+    "（與個股分析 AI研判單檔匯出同內容：進場分數與組成、五天期機率、因子值、" +
+    "回測表、公式權重、資料來源日期、限制與非投資建議）。");
+  L.push("- 成功 " + okCount + " 檔" +
+    (failCount ? "；失敗 " + failCount + " 檔（各章節明標原因，未略過）" : "") + "。");
+  L.push("- 每天數據都會變：本檔為匯出當下各檔研判快照，存檔僅供日後對照參考；" +
+    "非投資建議、不給目標價。");
+  L.push("");
+  L.push("## 目錄");
+  L.push("");
+  items.forEach(function (x, i) {
+    L.push((i + 1) + ". " + (x.code || "") + (x.name ? " " + x.name : "") +
+      (x.error ? "（匯出失敗）" : ""));
+  });
+  items.forEach(function (x) {
+    L.push("");
+    L.push("---");
+    L.push("");
+    if (x.error) {
+      L.push("## " + (x.code || "") + (x.name ? " " + x.name : "") + " AI研判");
+      L.push("");
+      L.push("**本檔匯出失敗，未能產生研判。**原因：" + x.error);
+      L.push("");
+      L.push("請稍後重新更新預測或到個股分析 AI研判單檔匯出；" +
+        "失敗檔已在此明標，未默默略過。");
+      return;
+    }
+    var md = x.markdown || buildAiExportMarkdown(x.data || {});
+    // 單檔標題降一級（# → ##、## → ###），納入批次檔層級
+    md = md.replace(/^(#{1,5}) /gm, "$1# ");
+    L.push(md.replace(/\n+$/, ""));
+  });
+  return L.join("\n") + "\n";
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     emptyState: emptyState, validateState: validateState,
@@ -1521,6 +1588,10 @@ if (typeof module !== "undefined" && module.exports) {
     prunePredictionSnapshots: prunePredictionSnapshots,
     evaluatePredictionSnapshots: evaluatePredictionSnapshots,
     buildAiExportMarkdown: buildAiExportMarkdown, aiExportFilename: aiExportFilename,
+    predSelectionToggle: predSelectionToggle, predSelectionAll: predSelectionAll,
+    predSelectedCodes: predSelectedCodes,
+    buildBatchAiExportMarkdown: buildBatchAiExportMarkdown,
+    batchAiExportFilename: batchAiExportFilename,
     APP_VERSION: APP_VERSION, versionMismatchAction: versionMismatchAction,
     withTimeout: withTimeout
   };
@@ -3775,7 +3846,8 @@ if (typeof document !== "undefined") (function () {
   var LS_PRED = "ghmd-pwa-predictions-v1";
   var predState = { running: false, cancel: false, ran: false, market: null,
     results: null, slotInfo: null, errors: [], priceByCode: {}, backtests: {},
-    backtestAggCache: null };
+    backtestAggCache: null, indexRows: null,
+    selected: {}, batchRunning: false, batchCancel: false };
   function loadPredSnapshots() {
     try {
       var raw = JSON.parse(localStorage.getItem(LS_PRED) || "{}");
@@ -3910,6 +3982,7 @@ if (typeof document !== "undefined") (function () {
         market.overnightPct = overnightFactor(
           market.night ? market.night.pct : null, market.usAvgPct);
         var indexRows = res[2];
+        predState.indexRows = indexRows && indexRows.length ? indexRows : null;
         if (!indexRows || !indexRows.length)
           market.errors.push("加權指數：FinMind 查無 TAIEX，相對強度因子缺席");
         else market.indexCloses = indexRows.slice(-90).map(function (r) {
@@ -4032,12 +4105,160 @@ if (typeof document !== "undefined") (function () {
         backtestVerdictText(b) + "</td></tr>";
     }).join("");
     return '<tr class="pred-bt-row" data-pred-bt-row="' + esc(r.code) + '" hidden>' +
-      '<td colspan="8"><div class="pred-bt-detail">' +
+      '<td colspan="9"><div class="pred-bt-detail">' +
       '<div class="pred-bt-title">' + esc(r.code) + " " + esc(r.name) +
       " 回測明細（期間 " + esc(r.backtest.from) + " – " + esc(r.backtest.to) + "）</div>" +
       '<table class="pred-bt-tbl"><thead><tr><th>天期</th><th>命中率</th>' +
       "<th>永遠猜漲基準</th><th>判定</th><th>中性</th><th>判定結果</th></tr></thead>" +
       "<tbody>" + rows + "</tbody></table></div></td></tr>";
+  }
+  /* 批次匯出組裝（v0.5.8）：優先用預測更新已抓的價格/法人/市場因子，
+     缺的逐檔補抓（循序抓取節流，沿用既有模式）；失敗回 error item 明標。 */
+  function batchAiItem(code, exportedAt) {
+    var r = (predState.results || []).filter(function (x) { return x.code === code; })[0] || {};
+    var market = predState.market;
+    var rows = predState.priceByCode[code] || null;
+    var instRatio5 = r.instNetRatio5 != null ? r.instNetRatio5 : null;
+    var instDate = r.instDate || null;
+    var needPrice = !rows || rows.length < 65;
+    var needInst = instRatio5 == null && !r.pred;
+    var chain = Promise.resolve();
+    if (needPrice) chain = chain.then(function () {
+      return fetchPriceRows(code, 900).then(function (fetched) {
+        rows = fetched;
+        if (rows && rows.length) predState.priceByCode[code] = rows;
+      });
+    });
+    if (needInst) chain = chain.then(function () {
+      return fetchDataset("TaiwanStockInstitutionalInvestorsBuySell", code, daysAgo(30))
+        .then(function (inst) {
+          var sum = institutionalSummary(inst);
+          var d5 = sum.days.slice(-5);
+          var vol5 = (rows || []).slice(-5)
+            .reduce(function (a, x) { return a + x.volume; }, 0);
+          if (d5.length && vol5)
+            instRatio5 = d5.reduce(function (a, d) { return a + d.total; }, 0) / vol5;
+          if (sum.days.length) instDate = sum.days[sum.days.length - 1].date;
+        }).catch(function () { /* 法人補抓失敗：因子以無資料計，檔內明標 */ });
+    });
+    return chain.then(function () {
+      var entry = rows ? computeScore(rows) : null;
+      if (!entry)
+        return { code: code, name: nameOf(code),
+          error: r.error || "歷史不足 65 個交易日，無法計算進場分數" };
+      var snaps = loadPredSnapshots();
+      var snap = snaps.length ? snaps[snaps.length - 1] : null;
+      var indexRows = predState.indexRows ||
+        (market && market.indexCloses ? market.indexCloses
+          : (snap && snap.market ? snap.market.indexCloses : null));
+      var rsPp = r.rsPp != null ? r.rsPp
+        : (indexRows ? relativeStrengthPp(rows, indexRows, 20) : null);
+      var overnightPct = market ? market.overnightPct
+        : (snap && snap.market ? snap.market.overnightPct : null);
+      var snapshotLabel = market ? market.fetchedAt + " " + market.slotLabel
+        : (snap ? snap.date + " " + snap.slot + " 版" : null);
+      var lastRow = rows[rows.length - 1];
+      return { code: code, name: nameOf(code), data: {
+        code: code, name: nameOf(code),
+        market: securities[code] ? securities[code].market : "",
+        industry: securities[code] ? securities[code].industry : "",
+        baseDate: entry.date, close: lastRow ? lastRow.close : null,
+        exportedAt: exportedAt, entry: entry,
+        factors: { rsPp: rsPp, instNetRatio5: instRatio5,
+          overnightPct: overnightPct, snapshotLabel: snapshotLabel },
+        pred: predictHorizons({ score: entry.score, rsPp: rsPp,
+          instNetRatio5: instRatio5, overnightPct: overnightPct }, PRED_HORIZONS_AI),
+        predBacktest: backtestPrediction(rows, indexRows, PRED_HORIZONS_AI),
+        scoreBacktest: backtestScore(rows),
+        sources: { priceDate: entry.date, instDate: instDate,
+          indexDate: indexRows && indexRows.length
+            ? indexRows[indexRows.length - 1].date : null,
+          snapshotLabel: snapshotLabel }
+      } };
+    }).catch(function (e) {
+      return { code: code, name: nameOf(code), error: e.message };
+    });
+  }
+  function runBatchAiExport(mode) {
+    if (predState.batchRunning) return;
+    var codes = predSelectedCodes(
+      (predState.results || []).map(function (r) { return r.code; }),
+      predState.selected);
+    var status = $("predBatchStatus"), prog = $("predBatchProgress");
+    if (!codes.length) {
+      if (status) status.textContent = "尚未勾選任何股票，請先勾選再批次匯出。";
+      return;
+    }
+    predState.batchRunning = true; predState.batchCancel = false;
+    var exportBtn = $("predBatchExport"), copyBtn = $("predBatchCopy");
+    var cancelBtn = $("predBatchCancel");
+    if (exportBtn) exportBtn.disabled = true;
+    if (copyBtn) copyBtn.disabled = true;
+    if (cancelBtn) cancelBtn.hidden = false;
+    if (status) status.textContent = "批次組裝中…";
+    var now = aiExportNow();
+    var items = [], done = 0;
+    var chain = Promise.resolve();
+    codes.forEach(function (code) {
+      chain = chain.then(function () {
+        if (predState.batchCancel) return;
+        return batchAiItem(code, now.text).then(function (item) {
+          items.push(item);
+        }).then(function () {
+          done++;
+          if (prog) prog.innerHTML =
+            progressHtml(done, codes.length, "逐檔組裝 AI研判（缺資料才補抓）");
+        });
+      });
+    });
+    chain.then(function () {
+      predState.batchRunning = false;
+      if (cancelBtn) cancelBtn.hidden = true;
+      if (prog) prog.innerHTML = "";
+      updatePredSelectionUi();
+      if (predState.batchCancel) {
+        if (status) status.textContent = "已取消批次匯出（完成 " + items.length +
+          "/" + codes.length + " 檔），未產生檔案。";
+        return;
+      }
+      var markdown = buildBatchAiExportMarkdown(items, { exportedAt: now.text });
+      var filename = batchAiExportFilename(items.length, now.stamp);
+      var failCount = items.filter(function (x) { return x.error; }).length;
+      if (mode === "copy") {
+        var showFallback = function () {
+          var box = $("predBatchFallback"), ta = $("predBatchText");
+          if (box && ta) { box.hidden = false; ta.value = markdown; ta.focus(); ta.select(); }
+          if (status) status.textContent = "複製失敗，請選取下方文字手動複製。";
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(markdown).then(function () {
+            if (status) status.textContent = "批次全文已複製（" + items.length + " 檔" +
+              (failCount ? "，含失敗 " + failCount + " 檔明標" : "") + "）。";
+          }, showFallback);
+        } else showFallback();
+      } else {
+        download(filename, markdown, "text/markdown;charset=utf-8");
+        if (status) status.textContent = "已匯出 " + filename +
+          (failCount ? "（含失敗 " + failCount + " 檔，檔內明標）" : "");
+      }
+    }).catch(function (e) {
+      predState.batchRunning = false;
+      if (cancelBtn) cancelBtn.hidden = true;
+      if (prog) prog.innerHTML = "";
+      updatePredSelectionUi();
+      if (status) status.textContent = "批次匯出失敗：" + e.message;
+    });
+  }
+  function updatePredSelectionUi() {
+    var codes = (predState.results || []).map(function (r) { return r.code; });
+    var n = predSelectedCodes(codes, predState.selected).length;
+    var count = $("predSelCount");
+    if (count) count.textContent = "已勾選 " + n + " / " + codes.length + " 檔";
+    var exportBtn = $("predBatchExport"), copyBtn = $("predBatchCopy");
+    if (exportBtn) exportBtn.disabled = !n || predState.batchRunning;
+    if (copyBtn) copyBtn.disabled = !n || predState.batchRunning;
+    Array.prototype.forEach.call(document.querySelectorAll("[data-pred-check]"),
+      function (box) { box.checked = !!predState.selected[box.getAttribute("data-pred-check")]; });
   }
   function renderPrediction() {
     var el = $("predResult");
@@ -4075,28 +4296,52 @@ if (typeof document !== "undefined") (function () {
     if (predState.errors.length)
       html += '<p class="warn">逐檔失敗：' + predState.errors.map(esc).join("；") + "</p>";
     if (results && results.length) {
-      html += '<div class="tablewrap pred-tablewrap"><table class="tbl pred-tbl">' +
-        '<colgroup><col class="pc-stock"><col class="pc-close"><col class="pc-score">' +
+      var resultCodes = results.map(function (r) { return r.code; });
+      // 勾選只保留仍在表內的代號（自選變動/重跑後不留幽靈勾選）
+      predState.selected = predSelectionAll(
+        predSelectedCodes(resultCodes, predState.selected), true);
+      var selCount = predSelectedCodes(resultCodes, predState.selected).length;
+      html += '<div class="row wrap gap pred-batch-bar">' +
+        '<button type="button" class="btn small" id="predSelectAll">全選</button>' +
+        '<button type="button" class="btn small" id="predSelectNone">取消全選</button>' +
+        '<span class="note" id="predSelCount">已勾選 ' + selCount + " / " +
+        results.length + " 檔</span>" +
+        '<button type="button" class="btn small primary" id="predBatchExport"' +
+        (selCount ? "" : " disabled") + ">批次匯出 AI研判（Markdown）</button>" +
+        '<button type="button" class="btn small" id="predBatchCopy"' +
+        (selCount ? "" : " disabled") + ">複製批次全文</button>" +
+        '<button type="button" class="btn small" id="predBatchCancel" hidden>取消批次</button>' +
+        '<span class="note" id="predBatchStatus" role="status"></span></div>' +
+        '<div id="predBatchProgress"></div>' +
+        '<div id="predBatchFallback" hidden><p class="note">複製失敗，請選取下方文字手動複製：</p>' +
+        '<textarea id="predBatchText" readonly rows="12" ' +
+        'style="width:100%;box-sizing:border-box;font-family:monospace"></textarea></div>' +
+        '<div class="tablewrap pred-tablewrap"><table class="tbl pred-tbl">' +
+        '<colgroup><col class="pc-check"><col class="pc-stock"><col class="pc-close"><col class="pc-score">' +
         '<col class="pc-prob"><col class="pc-prob"><col class="pc-prob"><col class="pc-prob">' +
         '<col class="pc-bt"></colgroup>' +
-        '<thead><tr><th>股票</th><th>收盤</th>' +
+        '<thead><tr><th>勾選</th><th>股票</th><th>收盤</th>' +
         "<th>分數</th><th>1日</th><th>5日</th><th>10日</th><th>20日</th>" +
         "<th>回測</th></tr></thead><tbody>" +
         results.map(function (r) {
+          var checkCell = '<td class="pred-check-cell">' +
+            '<input type="checkbox" class="pred-check" data-pred-check="' + esc(r.code) +
+            '" aria-label="勾選 ' + esc(r.code) + " " + esc(r.name) + ' 批次匯出"' +
+            (predState.selected[r.code] ? " checked" : "") + "></td>";
           var stockCell = '<span class="pred-code">' + esc(r.code) + '</span>' +
             '<span class="pred-name">' + esc(r.name) + "</span>";
-          if (!r.pred) return '<tr data-pred-code="' + esc(r.code) + '" style="cursor:pointer"><td>' +
-            stockCell + '</td><td colspan="7">' +
+          if (!r.pred) return '<tr data-pred-code="' + esc(r.code) + '" style="cursor:pointer">' +
+            checkCell + "<td>" + stockCell + '</td><td colspan="7">' +
             esc(r.error || "歷史不足 65 個交易日，無法預測") + "</td></tr>";
-          return '<tr data-pred-code="' + esc(r.code) + '" style="cursor:pointer"><td>' +
-            stockCell + '</td><td><span class="pred-close">' + fmt(r.close) + "</span>" +
+          return '<tr data-pred-code="' + esc(r.code) + '" style="cursor:pointer">' +
+            checkCell + "<td>" + stockCell + '</td><td><span class="pred-close">' + fmt(r.close) + "</span>" +
             '<span class="pred-date" title="基準日 ' + esc(r.baseDate || "") + '">' +
             esc(String(r.baseDate || "").slice(5)) + "</span></td><td>" +
             r.score + "</td>" +
             PRED_HORIZONS.map(function (h) { return "<td>" + predProbCell(r.pred[h]) + "</td>"; }).join("") +
             "<td>" + predBacktestCell(r) + "</td></tr>" + predBacktestDetailRow(r);
         }).join("") + "</tbody></table></div>" +
-        '<p class="note">機率為未來 N 個交易日收盤高於基準日收盤的模型機率；≥55% 偏多、≤45% 偏空、其餘中性。收盤下小字為基準日（月-日）；點列進個股分析；「回測」欄點開在該列下方看逐檔四天期明細（含基準），再點一次收合。</p>';
+        '<p class="note">機率為未來 N 個交易日收盤高於基準日收盤的模型機率；≥55% 偏多、≤45% 偏空、其餘中性。收盤下小字為基準日（月-日）；點列進個股分析（點勾選框不會跳轉）；「回測」欄點開在該列下方看逐檔四天期明細（含基準），再點一次收合。勾選後可批次匯出所選檔的完整 AI研判（合併一個 Markdown，含目錄與逐檔章節），或複製批次全文；優先用本次預測已抓資料組裝，缺的逐檔補抓（進度顯示、可取消），失敗檔在檔內明標。</p>';
     } else if (!predState.running) {
       var todaySnaps = snaps.filter(function (s) { return s.date === now.date; });
       html += '<p class="empty">' + (todaySnaps.length
@@ -4200,6 +4445,38 @@ if (typeof document !== "undefined") (function () {
     });
     Array.prototype.forEach.call(el.querySelectorAll(".pred-bt-row"), function (row) {
       row.addEventListener("click", function (ev) { ev.stopPropagation(); });
+    });
+    // 勾選批次匯出（v0.5.8）：點勾選框不觸發列跳轉
+    Array.prototype.forEach.call(el.querySelectorAll("[data-pred-check]"), function (box) {
+      box.addEventListener("click", function (ev) { ev.stopPropagation(); });
+      box.addEventListener("change", function () {
+        predState.selected = predSelectionToggle(
+          predState.selected, box.getAttribute("data-pred-check"), box.checked);
+        updatePredSelectionUi();
+      });
+    });
+    var selAll = el.querySelector("#predSelectAll");
+    if (selAll) selAll.addEventListener("click", function () {
+      predState.selected = predSelectionAll(
+        (predState.results || []).map(function (r) { return r.code; }), true);
+      updatePredSelectionUi();
+    });
+    var selNone = el.querySelector("#predSelectNone");
+    if (selNone) selNone.addEventListener("click", function () {
+      predState.selected = predSelectionAll([], false);
+      updatePredSelectionUi();
+    });
+    var batchExport = el.querySelector("#predBatchExport");
+    if (batchExport) batchExport.addEventListener("click", function () {
+      runBatchAiExport("download");
+    });
+    var batchCopy = el.querySelector("#predBatchCopy");
+    if (batchCopy) batchCopy.addEventListener("click", function () {
+      runBatchAiExport("copy");
+    });
+    var batchCancel = el.querySelector("#predBatchCancel");
+    if (batchCancel) batchCancel.addEventListener("click", function () {
+      predState.batchCancel = true;
     });
   }
   function maybeAutoPrediction() {
