@@ -1,12 +1,12 @@
 "use strict";
-/* Taiwan Stock Tracer v0.5.5 — 純前端，個人資料只存 localStorage。
+/* Taiwan Stock Tracer v0.5.6 — 純前端，個人資料只存 localStorage。
    純函式（匯出/匯入/分數）與 DOM 分離，方便 node 測試 round-trip。 */
 
 /* ================= 純函式區（可被 node require 測試） ================= */
 
 var SCHEMA_VERSION = 1;
-var APP_VERSION = "0.5.5";
-/* 版本守門（v0.5.5）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
+var APP_VERSION = "0.5.6";
+/* 版本守門（v0.5.1）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
    造成新舊殼混搭，按鈕綁不到 handler）時，自動 reload 一次；已 reload 過仍不一致
    則顯示警告，不無限 reload。回傳 "ok" | "reload" | "warn"。 */
 function versionMismatchAction(htmlVersion, jsVersion, alreadyReloaded) {
@@ -1169,11 +1169,14 @@ function backtestPrediction(rows, indexRows, horizons) {
   var out = { from: from, to: to, horizons: {} };
   horizons.forEach(function (h) {
     var s = stats[h];
+    var hitRate = s.judged ? s.hits / s.judged * 100 : null;
+    var baseRate = s.matured ? s.baseHits / s.matured * 100 : null;
     out.horizons[h] = {
       judged: s.judged, hits: s.hits, neutral: s.neutral, pending: s.pending,
       matured: s.matured, baseHits: s.baseHits,
-      hitRate: s.judged ? s.hits / s.judged * 100 : null,
-      baseRate: s.matured ? s.baseHits / s.matured * 100 : null
+      hitRate: hitRate, baseRate: baseRate,
+      edge: (hitRate != null && baseRate != null) ? hitRate - baseRate : null,
+      beatsBase: (hitRate != null && baseRate != null) ? hitRate > baseRate : null
     };
   });
   return out;
@@ -3722,6 +3725,16 @@ if (typeof document !== "undefined") (function () {
   }
   /* 逐檔回測明細（v0.5.5）：按鈕顯示 20 日，點開在該列下方插入整列寬明細
      （舊版 details 擠在最右窄欄逐字換行，改跨欄列四天期一行一列）。 */
+  /* 判定結果文字（v0.5.6）：優先用 beatsBase，舊快取物件缺欄位時以
+     hitRate/baseRate 現算；兩者缺一（資料缺漏）才顯示「—」。 */
+  function backtestVerdictText(b) {
+    if (!b) return "—";
+    var beats = b.beatsBase != null ? b.beatsBase
+      : (b.hitRate != null && b.baseRate != null) ? b.hitRate > b.baseRate : null;
+    if (beats === false) return "<b>無優勢</b>";
+    if (beats === true) return "優於基準";
+    return "—";
+  }
   function predBacktestCell(r) {
     if (!r.backtest) return "無資料";
     var b20 = r.backtest.horizons[20];
@@ -3738,8 +3751,7 @@ if (typeof document !== "undefined") (function () {
         (b && b.hitRate != null ? b.hitRate.toFixed(1) + "%" : "無資料") + "</td><td>" +
         (b && b.baseRate != null ? b.baseRate.toFixed(1) + "%" : "無資料") + "</td><td>" +
         (b ? b.judged : "—") + "</td><td>" + (b ? b.neutral : "—") + "</td><td>" +
-        (b && b.beatsBase === false ? "<b>無優勢</b>"
-          : b && b.beatsBase ? "優於基準" : "—") + "</td></tr>";
+        backtestVerdictText(b) + "</td></tr>";
     }).join("");
     return '<tr class="pred-bt-row" data-pred-bt-row="' + esc(r.code) + '" hidden>' +
       '<td colspan="8"><div class="pred-bt-detail">' +
