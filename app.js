@@ -1,12 +1,12 @@
 "use strict";
-/* Taiwan Stock Tracer v0.5.2 — 純前端，個人資料只存 localStorage。
+/* Taiwan Stock Tracer v0.5.3 — 純前端，個人資料只存 localStorage。
    純函式（匯出/匯入/分數）與 DOM 分離，方便 node 測試 round-trip。 */
 
 /* ================= 純函式區（可被 node require 測試） ================= */
 
 var SCHEMA_VERSION = 1;
-var APP_VERSION = "0.5.2";
-/* 版本守門（v0.5.2）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
+var APP_VERSION = "0.5.3";
+/* 版本守門（v0.5.3）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
    造成新舊殼混搭，按鈕綁不到 handler）時，自動 reload 一次；已 reload 過仍不一致
    則顯示警告，不無限 reload。回傳 "ok" | "reload" | "warn"。 */
 function versionMismatchAction(htmlVersion, jsVersion, alreadyReloaded) {
@@ -2867,7 +2867,7 @@ if (typeof document !== "undefined") (function () {
       PRED_HORIZONS.map(function (h) {
         var b = bt ? bt.horizons[h] : null;
         return "<tr><td>" + h + " 個交易日</td><td>" + pred[h].prob.toFixed(0) + "%</td><td>" +
-          predProbCell(pred[h]).replace(/^[\s\S]*?・/, "") + "</td><td>" +
+          "<span class=\"" + (pred[h].dir === "偏多" ? "up" : pred[h].dir === "偏空" ? "down" : "flat") + "\">" + pred[h].dir + "</span>" + "</td><td>" +
           (b && b.hitRate != null ? b.hitRate.toFixed(1) + "%" : "無資料") + "</td><td>" +
           (b && b.baseRate != null ? b.baseRate.toFixed(1) + "%" : "無資料") + "</td><td>" +
           (b ? b.judged + "（中性 " + b.neutral + "）" : "無資料") + "</td></tr>";
@@ -3562,7 +3562,8 @@ if (typeof document !== "undefined") (function () {
   function predProbCell(p) {
     if (!p) return "無資料";
     var cls = p.dir === "偏多" ? "up" : p.dir === "偏空" ? "down" : "flat";
-    return '<span class="' + cls + '">' + p.prob.toFixed(0) + "%・" + p.dir + "</span>";
+    return '<span class="pred-prob ' + cls + '"><span class="pred-pct">' +
+      p.prob.toFixed(0) + '%</span> <span class="pred-dir">' + p.dir + "</span></span>";
   }
   function predShowError(e) {
     predState.running = false;
@@ -3715,7 +3716,7 @@ if (typeof document !== "undefined") (function () {
   }
   /* 逐檔回測明細（可展開）：summary 顯示 20 日，展開四天期 */
   function predBacktestCell(r) {
-    if (!r.backtest) return "無資料（歷史不足）";
+    if (!r.backtest) return "無資料";
     var b20 = r.backtest.horizons[20];
     var lines = PRED_HORIZONS.map(function (h) {
       var b = r.backtest.horizons[h];
@@ -3723,8 +3724,9 @@ if (typeof document !== "undefined") (function () {
         (b ? "・判定 " + b.judged + "・中性 " + b.neutral : "") +
         (b && b.beatsBase === false ? "・<b>無優勢</b>" : "");
     }).join("<br>");
-    return '<details class="pred-bt"><summary>20日 ' + btRateText(b20) +
-      "（點開四天期）</summary>" + lines +
+    return '<details class="pred-bt"><summary title="點開四天期回測明細">20日 ' +
+      (b20 && b20.hitRate != null ? b20.hitRate.toFixed(0) + "%" : "無資料") +
+      " ▸</summary>" + lines +
       "<br>期間 " + esc(r.backtest.from) + " – " + esc(r.backtest.to) + "</details>";
   }
   function renderPrediction() {
@@ -3763,20 +3765,28 @@ if (typeof document !== "undefined") (function () {
     if (predState.errors.length)
       html += '<p class="warn">逐檔失敗：' + predState.errors.map(esc).join("；") + "</p>";
     if (results && results.length) {
-      html += '<div class="tablewrap"><table class="tbl"><thead><tr><th>股票</th><th>收盤（基準日）</th>' +
-        "<th>進場分數</th><th>1日</th><th>5日</th><th>10日</th><th>20日</th>" +
-        "<th>回測正確率（歷史）</th></tr></thead><tbody>" +
+      html += '<div class="tablewrap pred-tablewrap"><table class="tbl pred-tbl">' +
+        '<colgroup><col class="pc-stock"><col class="pc-close"><col class="pc-score">' +
+        '<col class="pc-prob"><col class="pc-prob"><col class="pc-prob"><col class="pc-prob">' +
+        '<col class="pc-bt"></colgroup>' +
+        '<thead><tr><th>股票</th><th>收盤</th>' +
+        "<th>分數</th><th>1日</th><th>5日</th><th>10日</th><th>20日</th>" +
+        "<th>回測</th></tr></thead><tbody>" +
         results.map(function (r) {
+          var stockCell = '<span class="pred-code">' + esc(r.code) + '</span>' +
+            '<span class="pred-name">' + esc(r.name) + "</span>";
           if (!r.pred) return '<tr data-pred-code="' + esc(r.code) + '" style="cursor:pointer"><td>' +
-            esc(r.code) + " " + esc(r.name) + '</td><td colspan="7">' +
+            stockCell + '</td><td colspan="7">' +
             esc(r.error || "歷史不足 65 個交易日，無法預測") + "</td></tr>";
           return '<tr data-pred-code="' + esc(r.code) + '" style="cursor:pointer"><td>' +
-            esc(r.code) + " " + esc(r.name) + "</td><td>" + fmt(r.close) + "（" +
-            esc(r.baseDate) + "）</td><td>" + r.score + "</td>" +
+            stockCell + '</td><td><span class="pred-close">' + fmt(r.close) + "</span>" +
+            '<span class="pred-date" title="基準日 ' + esc(r.baseDate || "") + '">' +
+            esc(String(r.baseDate || "").slice(5)) + "</span></td><td>" +
+            r.score + "</td>" +
             PRED_HORIZONS.map(function (h) { return "<td>" + predProbCell(r.pred[h]) + "</td>"; }).join("") +
             "<td>" + predBacktestCell(r) + "</td></tr>";
         }).join("") + "</tbody></table></div>" +
-        '<p class="note">機率為未來 N 個交易日收盤高於基準日收盤的模型機率；≥55% 偏多、≤45% 偏空、其餘中性。點列進個股分析；「回測正確率」欄可點開看逐檔四天期明細。</p>';
+        '<p class="note">機率為未來 N 個交易日收盤高於基準日收盤的模型機率；≥55% 偏多、≤45% 偏空、其餘中性。收盤下小字為基準日（月-日）；點列進個股分析；「回測」欄點開看逐檔四天期明細（含基準）。</p>';
     } else if (!predState.running) {
       var todaySnaps = snaps.filter(function (s) { return s.date === now.date; });
       html += '<p class="empty">' + (todaySnaps.length
