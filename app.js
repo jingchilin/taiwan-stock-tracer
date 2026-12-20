@@ -1,12 +1,12 @@
 "use strict";
-/* Taiwan Stock Tracer v0.5.4 — 純前端，個人資料只存 localStorage。
+/* Taiwan Stock Tracer v0.5.5 — 純前端，個人資料只存 localStorage。
    純函式（匯出/匯入/分數）與 DOM 分離，方便 node 測試 round-trip。 */
 
 /* ================= 純函式區（可被 node require 測試） ================= */
 
 var SCHEMA_VERSION = 1;
-var APP_VERSION = "0.5.4";
-/* 版本守門（v0.5.4）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
+var APP_VERSION = "0.5.5";
+/* 版本守門（v0.5.5）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
    造成新舊殼混搭，按鈕綁不到 handler）時，自動 reload 一次；已 reload 過仍不一致
    則顯示警告，不無限 reload。回傳 "ok" | "reload" | "warn"。 */
 function versionMismatchAction(htmlVersion, jsVersion, alreadyReloaded) {
@@ -3720,25 +3720,34 @@ if (typeof document !== "undefined") (function () {
     predState.backtestAggCache = { key: key, agg: agg };
     return agg;
   }
-  function btRateText(b) {
-    if (!b || b.hitRate == null) return "無資料";
-    return b.hitRate.toFixed(1) + "%（基準 " +
-      (b.baseRate == null ? "無資料" : b.baseRate.toFixed(1) + "%") + "）";
-  }
-  /* 逐檔回測明細（可展開）：summary 顯示 20 日，展開四天期 */
+  /* 逐檔回測明細（v0.5.5）：按鈕顯示 20 日，點開在該列下方插入整列寬明細
+     （舊版 details 擠在最右窄欄逐字換行，改跨欄列四天期一行一列）。 */
   function predBacktestCell(r) {
     if (!r.backtest) return "無資料";
     var b20 = r.backtest.horizons[20];
-    var lines = PRED_HORIZONS.map(function (h) {
-      var b = r.backtest.horizons[h];
-      return h + "日 " + btRateText(b) +
-        (b ? "・判定 " + b.judged + "・中性 " + b.neutral : "") +
-        (b && b.beatsBase === false ? "・<b>無優勢</b>" : "");
-    }).join("<br>");
-    return '<details class="pred-bt"><summary title="點開四天期回測明細">20日 ' +
+    return '<button type="button" class="pred-bt-btn" data-pred-bt="' + esc(r.code) +
+      '" aria-expanded="false" title="點開四天期回測明細">20日 ' +
       (b20 && b20.hitRate != null ? b20.hitRate.toFixed(0) + "%" : "無資料") +
-      " ▸</summary>" + lines +
-      "<br>期間 " + esc(r.backtest.from) + " – " + esc(r.backtest.to) + "</details>";
+      ' <span class="pred-bt-arrow">▸</span></button>';
+  }
+  function predBacktestDetailRow(r) {
+    if (!r.backtest) return "";
+    var rows = PRED_HORIZONS.map(function (h) {
+      var b = r.backtest.horizons[h];
+      return "<tr><td>" + h + " 日</td><td>" +
+        (b && b.hitRate != null ? b.hitRate.toFixed(1) + "%" : "無資料") + "</td><td>" +
+        (b && b.baseRate != null ? b.baseRate.toFixed(1) + "%" : "無資料") + "</td><td>" +
+        (b ? b.judged : "—") + "</td><td>" + (b ? b.neutral : "—") + "</td><td>" +
+        (b && b.beatsBase === false ? "<b>無優勢</b>"
+          : b && b.beatsBase ? "優於基準" : "—") + "</td></tr>";
+    }).join("");
+    return '<tr class="pred-bt-row" data-pred-bt-row="' + esc(r.code) + '" hidden>' +
+      '<td colspan="8"><div class="pred-bt-detail">' +
+      '<div class="pred-bt-title">' + esc(r.code) + " " + esc(r.name) +
+      " 回測明細（期間 " + esc(r.backtest.from) + " – " + esc(r.backtest.to) + "）</div>" +
+      '<table class="pred-bt-tbl"><thead><tr><th>天期</th><th>命中率</th>' +
+      "<th>永遠猜漲基準</th><th>判定</th><th>中性</th><th>判定結果</th></tr></thead>" +
+      "<tbody>" + rows + "</tbody></table></div></td></tr>";
   }
   function renderPrediction() {
     var el = $("predResult");
@@ -3795,9 +3804,9 @@ if (typeof document !== "undefined") (function () {
             esc(String(r.baseDate || "").slice(5)) + "</span></td><td>" +
             r.score + "</td>" +
             PRED_HORIZONS.map(function (h) { return "<td>" + predProbCell(r.pred[h]) + "</td>"; }).join("") +
-            "<td>" + predBacktestCell(r) + "</td></tr>";
+            "<td>" + predBacktestCell(r) + "</td></tr>" + predBacktestDetailRow(r);
         }).join("") + "</tbody></table></div>" +
-        '<p class="note">機率為未來 N 個交易日收盤高於基準日收盤的模型機率；≥55% 偏多、≤45% 偏空、其餘中性。收盤下小字為基準日（月-日）；點列進個股分析；「回測」欄點開看逐檔四天期明細（含基準）。</p>';
+        '<p class="note">機率為未來 N 個交易日收盤高於基準日收盤的模型機率；≥55% 偏多、≤45% 偏空、其餘中性。收盤下小字為基準日（月-日）；點列進個股分析；「回測」欄點開在該列下方看逐檔四天期明細（含基準），再點一次收合。</p>';
     } else if (!predState.running) {
       var todaySnaps = snaps.filter(function (s) { return s.date === now.date; });
       html += '<p class="empty">' + (todaySnaps.length
@@ -3887,8 +3896,20 @@ if (typeof document !== "undefined") (function () {
     Array.prototype.forEach.call(el.querySelectorAll("[data-pred-code]"), function (tr) {
       tr.addEventListener("click", function () { openAnalysis(tr.getAttribute("data-pred-code")); });
     });
-    Array.prototype.forEach.call(el.querySelectorAll("details.pred-bt"), function (d) {
-      d.addEventListener("click", function (ev) { ev.stopPropagation(); });
+    Array.prototype.forEach.call(el.querySelectorAll("[data-pred-bt]"), function (btn) {
+      btn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var row = el.querySelector('[data-pred-bt-row="' + btn.getAttribute("data-pred-bt") + '"]');
+        if (!row) return;
+        var open = row.hidden;
+        row.hidden = !open;
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+        var arrow = btn.querySelector(".pred-bt-arrow");
+        if (arrow) arrow.textContent = open ? "▾" : "▸";
+      });
+    });
+    Array.prototype.forEach.call(el.querySelectorAll(".pred-bt-row"), function (row) {
+      row.addEventListener("click", function (ev) { ev.stopPropagation(); });
     });
   }
   function maybeAutoPrediction() {
