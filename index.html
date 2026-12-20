@@ -9,7 +9,8 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon.svg">
 <link rel="apple-touch-icon" href="icons/icon.svg">
-<link rel="stylesheet" href="styles.css">
+<meta name="app-version" content="0.5.1">
+<link rel="stylesheet" href="styles.css?v=0.5.1">
 </head>
 <body>
 <header class="topbar">
@@ -250,9 +251,36 @@
 </main>
 
 <footer>
-  <p>Taiwan Stock Tracer v0.5.0・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
+  <p>Taiwan Stock Tracer v0.5.1・盤後資料，非即時行情・唯讀分析，不構成投資建議</p>
 </footer>
 
-<script src="app.js"></script>
+<script src="app.js?v=0.5.1"></script>
+<script>
+/* 版本守門：index 與 app.js 版本不一致（快取新舊殼混搭）時自動 reload 一次，
+   仍不一致則顯示警告。inline 執行，即使 app.js 是舊版也能攔截。 */
+(function () {
+  var meta = document.querySelector('meta[name="app-version"]');
+  var htmlVer = meta ? meta.getAttribute("content") : null;
+  var jsVer = window.TST_APP_VERSION || null;
+  if (!htmlVer || htmlVer === jsVer) return;
+  var key = "tst-version-reload-" + htmlVer;
+  var already = false;
+  try { already = sessionStorage.getItem(key) === "1"; } catch (e) {}
+  if (!already) {
+    try { sessionStorage.setItem(key, "1"); } catch (e) {}
+    location.reload();
+    return;
+  }
+  var div = document.createElement("div");
+  div.className = "card";
+  div.setAttribute("role", "alert");
+  div.innerHTML = "<b>版本不一致</b>：頁面 v" + htmlVer + "、程式 " +
+    (jsVer ? "v" + jsVer : "未載入") +
+    "，瀏覽器快取尚未更新，部分按鈕可能無反應。請按 Ctrl+F5 強制重新整理，" +
+    "或清除此網站的快取後再開啟。";
+  var main = document.querySelector("main");
+  if (main) main.insertBefore(div, main.firstChild);
+})();
+</script>
 </body>
 </html>

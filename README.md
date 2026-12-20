@@ -2,7 +2,7 @@
 
 台股與 ETF 盤後分析的獨立 PWA 版：自選股（多組合）、個人持股、個股分析（含產業星鏈／產業比較／主力動能／籌碼風險）、雙股對比、策略回測、定期定額、持倉警示、自選選股、任務報告、匯出／匯入與「預測進場時機點」規則分數。純靜態網站，可放 GitHub Pages，手機可加到主畫面當 app 用。
 
-目前版本：**v0.5.0**
+目前版本：**v0.5.1**
 
 ## 功能
 
@@ -112,6 +112,8 @@ CSV（範例見 `sample/sample-import.csv`）：`type,group,code,shares,avgCost`
 - 其他構想：GitHub Actions 每日盤後抓行情存 JSON（解決 CORS、加速載入）、ETF 清單與配息行事曆、大盤風險溫度計（簡化版）。
 
 ## Changelog
+
+- v0.5.1（2026-12-20）：修「漲跌預測」頁「立即更新」按鈕沒反應。根因是 service worker 舊策略（stale-while-revalidate）造成新版 index.html 配舊版 app.js 的快取混搭，預測按鈕 handler 綁不上、自動觸發也不跑。修法：app.js/styles.css 加版本查詢參數（`?v=0.5.1`）、service worker 改 network-first（先抓最新殼、離線才用快取，activate 清舊快取）、index 內建版本守門（index 與 app.js 版本不一致自動 reload 一次，仍不一致顯示警告不無限 reload）；「立即更新」一按先顯示「更新中…」進度，同步/非同步錯誤都顯示在頁面錯誤卡不靜默；FinMind 抓取加 20 秒逾時（AbortController），逾時顯示原因不無限掛著。既有自選／持股／匯出匯入格式不變。若更新後仍看到舊版，請重新整理兩次或按 Ctrl+F5。
 
 - v0.5.0（2026-12-20）：新增「漲跌預測」分頁與 AI研判單檔預測——自選股未來 1／5／10／20 個交易日上漲機率（透明規則模型：進場分數＋相對強度＋法人＋隔夜因子，權重遞減、公式公開），四天期回測命中率 vs 永遠猜漲基準（中性不計分母、未優於基準明講）；07:10 夜盤＋美股／16:00 收盤／21:00 法人三時點版本，開啟 app 依台北時間自動抓對應版（靜態 PWA 無背景排程，限制明標，與 Muse 版差異寫明），快照存 localStorage 新 key（180 天上限）可看當日版本差異與累積真實命中率。資料來源實測（2026-12-20）：期交所官網、Stooq、Yahoo 皆無 CORS 標頭瀏覽器抓不到，夜盤改 FinMind `TaiwanFuturesDaily` after_market、美股改 FinMind `USStockPrice`（^DJI/^GSPC/^IXIC，每日約 08:00 更新）。既有自選／持股／匯出匯入格式不變。
 

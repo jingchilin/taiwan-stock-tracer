@@ -1,10 +1,32 @@
 "use strict";
-/* Taiwan Stock Tracer v0.5.0 — 純前端，個人資料只存 localStorage。
+/* Taiwan Stock Tracer v0.5.1 — 純前端，個人資料只存 localStorage。
    純函式（匯出/匯入/分數）與 DOM 分離，方便 node 測試 round-trip。 */
 
 /* ================= 純函式區（可被 node require 測試） ================= */
 
 var SCHEMA_VERSION = 1;
+var APP_VERSION = "0.5.1";
+/* 版本守門（v0.5.1）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
+   造成新舊殼混搭，按鈕綁不到 handler）時，自動 reload 一次；已 reload 過仍不一致
+   則顯示警告，不無限 reload。回傳 "ok" | "reload" | "warn"。 */
+function versionMismatchAction(htmlVersion, jsVersion, alreadyReloaded) {
+  if (!htmlVersion || htmlVersion === jsVersion) return "ok";
+  return alreadyReloaded ? "warn" : "reload";
+}
+/* Promise 逾時包裝（純函式，可 node 測試）：ms 內未 settle 就 reject，避免抓取無限掛著 */
+function withTimeout(promise, ms, label) {
+  return new Promise(function (resolve, reject) {
+    var done = false;
+    var timer = setTimeout(function () {
+      if (!done) { done = true; reject(new Error((label || "請求") + "逾時（" + Math.round(ms / 1000) + " 秒無回應）")); }
+    }, ms);
+    Promise.resolve(promise).then(function (v) {
+      if (!done) { done = true; clearTimeout(timer); resolve(v); }
+    }, function (e) {
+      if (!done) { done = true; clearTimeout(timer); reject(e); }
+    });
+  });
+}
 
 function emptyState() {
   return {
@@ -1245,12 +1267,15 @@ if (typeof module !== "undefined" && module.exports) {
     overnightFactor: overnightFactor, relativeStrengthPp: relativeStrengthPp,
     backtestPrediction: backtestPrediction, predictionSlotFor: predictionSlotFor,
     prunePredictionSnapshots: prunePredictionSnapshots,
-    evaluatePredictionSnapshots: evaluatePredictionSnapshots
+    evaluatePredictionSnapshots: evaluatePredictionSnapshots,
+    APP_VERSION: APP_VERSION, versionMismatchAction: versionMismatchAction,
+    withTimeout: withTimeout
   };
 }
 
 /* ================= 瀏覽器 UI 區 ================= */
 if (typeof document !== "undefined") (function () {
+  window.TST_APP_VERSION = APP_VERSION;
   var LS_STATE = "ghmd-pwa-state-v1";
   var LS_PRICES = "ghmd-pwa-prices-v1";
   var LS_SEC = "ghmd-pwa-securities-v1";
@@ -1329,7 +1354,7 @@ if (typeof document !== "undefined") (function () {
      TaiwanStockInfo 建名稱表（自動完成），TaiwanStockPrice 逐檔抓盤後歷史
      （最新收盤＋漲跌＋進場時機分數一次取得）。抓不到保留上次快取並標示日期。 */
   function fetchJSON(url) {
-    return fetch(url, { cache: "no-store" }).then(function (r) {
+    return withTimeout(fetch(url, { cache: "no-store" }), 20000, "資料請求").then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     });
@@ -1727,16 +1752,22 @@ if (typeof document !== "undefined") (function () {
   function fetchDataset(dataset, code, start) {
     var url = FINMIND + "?dataset=" + dataset + "&data_id=" + encodeURIComponent(code) +
       (start ? "&start_date=" + start : "");
-    return fetch(url, { cache: "no-store" }).then(function (r) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 20000) : null;
+    return fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok || (j.status && j.status !== 200))
           throw new Error(finmindError(r.status, j.msg));
         return j.data || [];
       });
     }).catch(function (e) {
+      if (e && e.name === "AbortError")
+        throw new Error("FinMind 請求逾時（20 秒無回應），請確認網路後重試。");
       if (/FinMind|額度/.test(e.message)) throw e;
       throw new Error("網路連線失敗（" + e.message + "），請確認網路後重試。");
-    });
+    }).then(function (v) { if (timer) clearTimeout(timer); return v; },
+      function (e) { if (timer) clearTimeout(timer); throw e; });
   }
   function loadAnalysisCache(code) {
     try {
@@ -3490,20 +3521,42 @@ if (typeof document !== "undefined") (function () {
     var cls = p.dir === "偏多" ? "up" : p.dir === "偏空" ? "down" : "flat";
     return '<span class="' + cls + '">' + p.prob.toFixed(0) + "%・" + p.dir + "</span>";
   }
+  function predShowError(e) {
+    predState.running = false;
+    var btn = $("predRun"), cancel = $("predCancel");
+    if (btn) btn.disabled = false;
+    if (cancel) cancel.hidden = true;
+    var prog = $("predProgress"); if (prog) prog.innerHTML = "";
+    var el = $("predResult");
+    if (el) el.innerHTML = '<div class="card"><b>預測更新失敗</b><br>' +
+      esc(e && e.message ? e.message : String(e)) +
+      '<br>舊快照保留，可按「立即更新」重試；若按鈕仍無反應，請重新整理頁面（Ctrl+F5）。</div>';
+  }
   function runPrediction(manual) {
     if (predState.running) return Promise.resolve();
-    var codes = watchCodesDedup();
-    var el = $("predResult"), prog = $("predProgress");
-    var now = taipeiNow();
-    var slotInfo = predictionSlotFor(now);
+    // 即時回饋：在任何可能 throw 的邏輯之前先 disabled 按鈕並顯示進度，不可靜默
+    var btn0 = $("predRun"), cancel0 = $("predCancel"), prog0 = $("predProgress");
+    if (btn0) btn0.disabled = true;
+    if (cancel0) cancel0.hidden = false;
+    if (prog0) prog0.innerHTML = '<p class="note">更新中…正在準備預測資料</p>' +
+      '<div class="progress"><i style="width:0%"></i></div>';
+    var codes, el, prog, now, slotInfo;
+    try {
+      codes = watchCodesDedup();
+      el = $("predResult"); prog = $("predProgress");
+      now = taipeiNow();
+      slotInfo = predictionSlotFor(now);
+    } catch (e) { predShowError(e); return Promise.resolve(); }
     predState.slotInfo = slotInfo;
     if (!codes.length) {
+      if (btn0) btn0.disabled = false;
+      if (cancel0) cancel0.hidden = true;
+      if (prog) prog.innerHTML = "";
       el.innerHTML = '<p class="empty">自選股是空的。請先到「自選股」加入股票，再回來算預測。</p>';
       predState.ran = true;
       return Promise.resolve();
     }
     predState.running = true; predState.cancel = false; predState.errors = [];
-    $("predRun").disabled = true; $("predCancel").hidden = false;
     prog.innerHTML = progressHtml(0, codes.length, "抓取市場因子（夜盤／美股／加權指數）與自選股");
     var market = { fetchedAt: now.date + " " + now.hhmm + "（台北）", slot: slotInfo.slot,
       slotLabel: slotInfo.label, us: [], usAvgPct: null, night: null,
@@ -3597,13 +3650,7 @@ if (typeof document !== "undefined") (function () {
           }
           renderPrediction();
         });
-      }).catch(function (e) {
-        predState.running = false;
-        $("predRun").disabled = false; $("predCancel").hidden = true;
-        prog.innerHTML = "";
-        el.innerHTML = '<div class="card"><b>預測更新失敗</b><br>' + esc(e.message) +
-          '<br>舊快照保留，可按「立即更新」重試。</div>';
-      });
+      }).catch(function (e) { predShowError(e); });
   }
   function renderPrediction() {
     var el = $("predResult");
@@ -3714,12 +3761,14 @@ if (typeof document !== "undefined") (function () {
     });
   }
   function maybeAutoPrediction() {
-    var now = taipeiNow();
-    var slotInfo = predictionSlotFor(now);
-    var snaps = loadPredSnapshots();
-    var has = snaps.some(function (s) { return s.date === now.date && s.slot === slotInfo.slot; });
-    if (!has && watchCodesDedup().length) runPrediction(false);
-    else renderPrediction();
+    try {
+      var now = taipeiNow();
+      var slotInfo = predictionSlotFor(now);
+      var snaps = loadPredSnapshots();
+      var has = snaps.some(function (s) { return s.date === now.date && s.slot === slotInfo.slot; });
+      if (!has && watchCodesDedup().length) runPrediction(false);
+      else renderPrediction();
+    } catch (e) { predShowError(e); }
   }
 
 
@@ -3844,8 +3893,8 @@ if (typeof document !== "undefined") (function () {
   $("screenForm").addEventListener("submit", function (ev) { ev.preventDefault(); runScreen(); });
   $("screenCancel").addEventListener("click", function () { screenState.cancel = true; });
   $("screenSort").addEventListener("change", renderScreenResults);
-  $("predRun").addEventListener("click", function () { runPrediction(true); });
-  $("predCancel").addEventListener("click", function () { predState.cancel = true; });
+  if ($("predRun")) $("predRun").addEventListener("click", function () { runPrediction(true); });
+  if ($("predCancel")) $("predCancel").addEventListener("click", function () { predState.cancel = true; });
   $("reportGen").addEventListener("click", generateReport);
   $("reportCopy").addEventListener("click", function () {
     if (!lastReport) generateReport();
@@ -3894,7 +3943,7 @@ if (typeof document !== "undefined") (function () {
   }
   renderAll();
   statusHint();
-  renderPrediction();
+  try { renderPrediction(); } catch (e) { predShowError(e); }
   maybeAutoPrediction();
   // 開啟 app 自動抓一次名稱表（當日快取有效則不重抓）；失敗退回代號顯示，不卡其他功能
   if (!(secFetchedDate === todayStr() && Object.keys(securities).length)) {
@@ -3910,6 +3959,6 @@ if (typeof document !== "undefined") (function () {
   }
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("sw.js").catch(function () { /* 離線殼註冊失敗不影響使用 */ });
+    navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).catch(function () { /* 離線殼註冊失敗不影響使用 */ });
   }
 })();
