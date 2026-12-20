@@ -2,9 +2,9 @@
    v0.5.1 起殼改 network-first：先抓網路最新版，失敗（離線）才用快取。
    舊版 stale-while-revalidate 會先回舊殼再背景更新，造成 index.html 與 app.js
    新舊混搭（新頁面配舊程式，按鈕 handler 綁不上、點了沒反應）。 */
-const CACHE = "ghmd-shell-v0.5.3";
+const CACHE = "ghmd-shell-v0.5.4";
 const SHELL = [
-  ".", "index.html", "styles.css?v=0.5.3", "app.js?v=0.5.3", "manifest.webmanifest",
+  ".", "index.html", "styles.css?v=0.5.4", "app.js?v=0.5.4", "manifest.webmanifest",
   "icons/icon.svg"
 ];
 self.addEventListener("install", (e) => {

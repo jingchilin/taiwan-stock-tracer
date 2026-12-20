@@ -1,12 +1,12 @@
 "use strict";
-/* Taiwan Stock Tracer v0.5.3 — 純前端，個人資料只存 localStorage。
+/* Taiwan Stock Tracer v0.5.4 — 純前端，個人資料只存 localStorage。
    純函式（匯出/匯入/分數）與 DOM 分離，方便 node 測試 round-trip。 */
 
 /* ================= 純函式區（可被 node require 測試） ================= */
 
 var SCHEMA_VERSION = 1;
-var APP_VERSION = "0.5.3";
-/* 版本守門（v0.5.3）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
+var APP_VERSION = "0.5.4";
+/* 版本守門（v0.5.4）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
    造成新舊殼混搭，按鈕綁不到 handler）時，自動 reload 一次；已 reload 過仍不一致
    則顯示警告，不無限 reload。回傳 "ok" | "reload" | "warn"。 */
 function versionMismatchAction(htmlVersion, jsVersion, alreadyReloaded) {
@@ -1075,14 +1075,19 @@ function chipRiskItems(input) {
    RS正規化 = clamp((近20日個股報酬-近20日加權指數報酬)×100 / 10, -1, 1)（跑贏10個百分點=1）
    法人正規化 = clamp(近5日法人淨買超股數÷近5日成交量 × 20, -1, 1)（淨買超占量5%=1）
    隔夜正規化 = clamp(隔夜因子% / 2, -1, 1)，隔夜因子 = 台指期夜盤漲跌%與美股三大指數平均漲跌%的平均
-   （只有一邊有資料時用該邊）；權重隨天期遞減，20日不計隔夜。
+   （只有一邊有資料時用該邊）；隔夜權重隨天期遞減，20日與60日不計隔夜。
+   60日（約一季，僅 AI研判單檔預測）權重比照20日趨勢延長：
+   進場分數 1.3→1.4、相對強度 0.9→1.0、法人 0.4→0.3、隔夜 0。
+   預測分頁自選表與快照維持 1/5/10/20 日不變。
    方向門檻：機率 >=55% 偏多、<=45% 偏空、其餘中性。非買賣建議、不給目標價。 */
 var PRED_HORIZONS = [1, 5, 10, 20];
+var PRED_HORIZONS_AI = [1, 5, 10, 20, 60];
 var PRED_WEIGHTS = {
   1:  { score: 0.9, rs: 0.5, inst: 0.6, overnight: 1.2 },
   5:  { score: 1.1, rs: 0.7, inst: 0.6, overnight: 0.3 },
   10: { score: 1.2, rs: 0.8, inst: 0.5, overnight: 0.1 },
-  20: { score: 1.3, rs: 0.9, inst: 0.4, overnight: 0 }
+  20: { score: 1.3, rs: 0.9, inst: 0.4, overnight: 0 },
+  60: { score: 1.4, rs: 1.0, inst: 0.3, overnight: 0 }
 };
 var PRED_DIR_UP = 55, PRED_DIR_DOWN = 45;
 function predDirection(prob) {
@@ -1093,8 +1098,9 @@ function overnightFactor(nightPct, usAvgPct) {
   if (!vals.length) return null;
   return vals.reduce(function (a, b) { return a + b; }, 0) / vals.length;
 }
-/* input: {score, rsPp(百分點), instNetRatio5(小數), overnightPct(%)}，任一可為 null */
-function predictHorizons(input) {
+/* input: {score, rsPp(百分點), instNetRatio5(小數), overnightPct(%)}，任一可為 null。
+   horizons 可選，預設 PRED_HORIZONS（預測分頁/快照）；AI研判傳 PRED_HORIZONS_AI（含60日）。 */
+function predictHorizons(input, horizons) {
   input = input || {};
   var norm = {
     score: input.score != null ? (input.score - 50) / 50 : null,
@@ -1105,7 +1111,7 @@ function predictHorizons(input) {
       ? clamp(input.overnightPct / 2, -1, 1) : null
   };
   var out = {};
-  PRED_HORIZONS.forEach(function (h) {
+  (horizons || PRED_HORIZONS).forEach(function (h) {
     var w = PRED_WEIGHTS[h], z = 0, used = [];
     ["score", "rs", "inst", "overnight"].forEach(function (k) {
       if (norm[k] != null && w[k]) { z += w[k] * norm[k]; used.push(k); }
@@ -1128,13 +1134,15 @@ function relativeStrengthPp(rows, indexRows, days) {
   return (b.close / a.close - im[b.date] / im[a.date]) * 100;
 }
 /* 預測模型歷史回測：逐日只用當日以前資料（進場分數＋RS；法人/隔夜無歷史序列不納入，頁面明標）。
-   每日算四天期機率與方向，實際報酬 = 之後 h 個交易日收盤報酬（未含息）。
+   每日算各天期機率與方向，實際報酬 = 之後 h 個交易日收盤報酬（未含息）。
    命中 = 方向偏多且報酬>0，或偏空且報酬<0；中性不計命中率分母、另外計數；報酬=0 計錯誤。
-   基準率 = 同期間已到期日「永遠猜漲」的正確率。 */
-function backtestPrediction(rows, indexRows) {
+   基準率 = 同期間已到期日「永遠猜漲」的正確率。
+   horizons 可選，預設四天期；AI研判傳五天期（含60日，樣本較少、逐日重疊嚴重，頁面明標）。 */
+function backtestPrediction(rows, indexRows, horizons) {
   if (!rows || rows.length < 110) return null;
+  horizons = horizons || PRED_HORIZONS;
   var stats = {};
-  PRED_HORIZONS.forEach(function (h) {
+  horizons.forEach(function (h) {
     stats[h] = { judged: 0, hits: 0, neutral: 0, matured: 0, baseHits: 0, pending: 0 };
   });
   var from = null, to = null;
@@ -1142,10 +1150,10 @@ function backtestPrediction(rows, indexRows) {
     var sc = computeScore(rows.slice(0, i + 1));
     if (!sc) continue;
     var rs = indexRows ? relativeStrengthPp(rows.slice(0, i + 1), indexRows, 20) : null;
-    var pred = predictHorizons({ score: sc.score, rsPp: rs });
+    var pred = predictHorizons({ score: sc.score, rsPp: rs }, horizons);
     if (!from) from = rows[i].date;
     to = rows[i].date;
-    PRED_HORIZONS.forEach(function (h) {
+    horizons.forEach(function (h) {
       var s = stats[h];
       if (i + h >= rows.length) { s.pending++; return; }
       var ret = rows[i + h].close / rows[i].close - 1;
@@ -1159,7 +1167,7 @@ function backtestPrediction(rows, indexRows) {
   }
   if (!from) return null;
   var out = { from: from, to: to, horizons: {} };
-  PRED_HORIZONS.forEach(function (h) {
+  horizons.forEach(function (h) {
     var s = stats[h];
     out.horizons[h] = {
       judged: s.judged, hits: s.hits, neutral: s.neutral, pending: s.pending,
@@ -1303,7 +1311,7 @@ if (typeof module !== "undefined" && module.exports) {
     SCORE_BANDS: SCORE_BANDS, SCORE_PART_INFO: SCORE_PART_INFO,
     FIVE_FACTOR_INFO: FIVE_FACTOR_INFO, scoreBandOf: scoreBandOf,
     peerTodoList: peerTodoList, shouldAutoFetchPeers: shouldAutoFetchPeers,
-    PRED_HORIZONS: PRED_HORIZONS, PRED_WEIGHTS: PRED_WEIGHTS,
+    PRED_HORIZONS: PRED_HORIZONS, PRED_HORIZONS_AI: PRED_HORIZONS_AI, PRED_WEIGHTS: PRED_WEIGHTS,
     predictHorizons: predictHorizons, predDirection: predDirection,
     overnightFactor: overnightFactor, relativeStrengthPp: relativeStrengthPp,
     backtestPrediction: backtestPrediction, aggregateBacktests: aggregateBacktests,
@@ -2859,20 +2867,20 @@ if (typeof document !== "undefined") (function () {
     }
     var pred = predictHorizons({ score: entry.score, rsPp: rsPp,
       instNetRatio5: instRatio5,
-      overnightPct: market ? market.overnightPct : null });
-    var bt = backtestPrediction(rows, indexRows);
+      overnightPct: market ? market.overnightPct : null }, PRED_HORIZONS_AI);
+    var bt = backtestPrediction(rows, indexRows, PRED_HORIZONS_AI);
     var html = "<h3>未來漲跌預測（基準日 " + esc(entry.date) + "）</h3>" +
       '<div class="tablewrap"><table class="tbl"><thead><tr><th>天期</th><th>上漲機率</th><th>方向</th>' +
       "<th>回測命中率</th><th>永遠猜漲基準</th><th>判定次數</th></tr></thead><tbody>" +
-      PRED_HORIZONS.map(function (h) {
+      PRED_HORIZONS_AI.map(function (h) {
         var b = bt ? bt.horizons[h] : null;
-        return "<tr><td>" + h + " 個交易日</td><td>" + pred[h].prob.toFixed(0) + "%</td><td>" +
+        return "<tr><td>" + h + " 個交易日" + (h === 60 ? "（約一季）" : "") + "</td><td>" + pred[h].prob.toFixed(0) + "%</td><td>" +
           "<span class=\"" + (pred[h].dir === "偏多" ? "up" : pred[h].dir === "偏空" ? "down" : "flat") + "\">" + pred[h].dir + "</span>" + "</td><td>" +
           (b && b.hitRate != null ? b.hitRate.toFixed(1) + "%" : "無資料") + "</td><td>" +
           (b && b.baseRate != null ? b.baseRate.toFixed(1) + "%" : "無資料") + "</td><td>" +
           (b ? b.judged + "（中性 " + b.neutral + "）" : "無資料") + "</td></tr>";
       }).join("") + "</tbody></table></div>";
-    var weak = bt ? PRED_HORIZONS.filter(function (h) {
+    var weak = bt ? PRED_HORIZONS_AI.filter(function (h) {
       var b = bt.horizons[h];
       return b.hitRate != null && b.baseRate != null && b.hitRate <= b.baseRate;
     }) : [];
@@ -2886,10 +2894,13 @@ if (typeof document !== "undefined") (function () {
         : (market.overnightPct >= 0 ? "+" : "") + market.overnightPct.toFixed(2) +
           "%（快照 " + esc(snap.date) + " " + esc(snap.slot) + " 版）") + "。" +
       (bt ? "回測期間 " + esc(bt.from) + " – " + esc(bt.to) +
-        "，只含分數＋相對強度（法人/隔夜無歷史序列），中性不計命中率分母。" : "歷史不足，回測無資料。") +
+        "，只含分數＋相對強度（法人/隔夜無歷史序列），中性不計命中率分母。" +
+        "60 日回測受抓取範圍（價格近 900 天）限制，已到期樣本較少且逐日重疊嚴重（相鄰訊號共用大部分持有期），" +
+        "有效獨立樣本遠少於判定次數，命中率僅供參考。" : "歷史不足，回測無資料。") +
       (weak.length ? "<b>注意：" + weak.join("、") +
         " 日天期回測命中率未優於「永遠猜漲」基準，此天期預測無優勢，請勿依賴。</b>" : "") +
-      "機率 ≥55% 偏多、≤45% 偏空。模型公式見「漲跌預測」分頁；非買賣建議、不給目標價。</p>";
+      "機率 ≥55% 偏多、≤45% 偏空。60 日權重比照 20 日趨勢延長（進場分數 1.4、相對強度 1.0、法人 0.3、隔夜 0），" +
+      "其餘天期公式見「漲跌預測」分頁；預測分頁自選表維持 1/5/10/20 日。非買賣建議、不給目標價。</p>";
     return html;
   }
 
@@ -3868,6 +3879,7 @@ if (typeof document !== "undefined") (function () {
     html += srcNote("模型：上漲機率 = 50 + 22×tanh(z)，夾 5–95%。z 權重（1/5/10/20 日）：進場分數 0.9/1.1/1.2/1.3、" +
       "相對強度（近20日跑贏加權指數百分點÷10，夾±1）0.5/0.7/0.8/0.9、法人（近5日淨買超占量×20，夾±1）0.6/0.6/0.5/0.4、" +
       "隔夜因子（夜盤與美股三大指數平均漲跌÷2，夾±1）1.2/0.3/0.1/0。缺因子以 0 計並在上方明說。" +
+      "個股分析 AI研判另有 60 日（約一季）單檔預測，權重比照 20 日趨勢延長（分數 1.4、相對強度 1.0、法人 0.3、隔夜 0）；本分頁自選表與快照維持四天期。" +
       "回測只含分數＋相對強度（法人/隔夜無歷史序列），與即時預測口徑不同，命中率未優於「永遠猜漲」基準時請勿依賴。" +
       "來源：FinMind（台股價格／法人／台指期夜盤 TaiwanFuturesDaily／美股 USStockPrice）。" +
       "機率預測非買賣建議、不給目標價、不保證漲跌。");
