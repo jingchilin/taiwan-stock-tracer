@@ -1,12 +1,12 @@
 "use strict";
-/* Taiwan Stock Tracer v0.5.1 — 純前端，個人資料只存 localStorage。
+/* Taiwan Stock Tracer v0.5.2 — 純前端，個人資料只存 localStorage。
    純函式（匯出/匯入/分數）與 DOM 分離，方便 node 測試 round-trip。 */
 
 /* ================= 純函式區（可被 node require 測試） ================= */
 
 var SCHEMA_VERSION = 1;
-var APP_VERSION = "0.5.1";
-/* 版本守門（v0.5.1）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
+var APP_VERSION = "0.5.2";
+/* 版本守門（v0.5.2）：index.html 與 app.js 版本不一致（service worker/HTTP 快取
    造成新舊殼混搭，按鈕綁不到 handler）時，自動 reload 一次；已 reload 過仍不一致
    則顯示警告，不無限 reload。回傳 "ok" | "reload" | "warn"。 */
 function versionMismatchAction(htmlVersion, jsVersion, alreadyReloaded) {
@@ -1163,9 +1163,50 @@ function backtestPrediction(rows, indexRows) {
     var s = stats[h];
     out.horizons[h] = {
       judged: s.judged, hits: s.hits, neutral: s.neutral, pending: s.pending,
-      matured: s.matured,
+      matured: s.matured, baseHits: s.baseHits,
       hitRate: s.judged ? s.hits / s.judged * 100 : null,
       baseRate: s.matured ? s.baseHits / s.matured * 100 : null
+    };
+  });
+  return out;
+}
+
+/* 自選股回測彙總：把逐檔 backtestPrediction 結果加總（方向性樣本加權，非逐檔平均）。
+   list: [{code, backtest}] 或 [backtest]；無回測者略過並計 skipped。
+   基準率以已到期樣本的 baseHits/matured 加總；舊格式缺 baseHits 時以 baseRate 反推。 */
+function aggregateBacktests(list) {
+  var stats = {}, from = null, to = null, stocks = 0, skipped = 0;
+  PRED_HORIZONS.forEach(function (h) {
+    stats[h] = { judged: 0, hits: 0, neutral: 0, pending: 0, matured: 0, baseHits: 0 };
+  });
+  (list || []).forEach(function (item) {
+    var bt = item && item.backtest ? item.backtest
+      : (item && item.horizons ? item : null);
+    if (!bt || !bt.horizons) { skipped++; return; }
+    stocks++;
+    if (bt.from && (!from || bt.from < from)) from = bt.from;
+    if (bt.to && (!to || bt.to > to)) to = bt.to;
+    PRED_HORIZONS.forEach(function (h) {
+      var b = bt.horizons[h]; if (!b) return;
+      var s = stats[h];
+      s.judged += b.judged || 0; s.hits += b.hits || 0;
+      s.neutral += b.neutral || 0; s.pending += b.pending || 0;
+      s.matured += b.matured || 0;
+      s.baseHits += b.baseHits != null ? b.baseHits
+        : (b.baseRate != null && b.matured ? Math.round(b.baseRate / 100 * b.matured) : 0);
+    });
+  });
+  if (!stocks) return null;
+  var out = { from: from, to: to, stocks: stocks, skipped: skipped, horizons: {} };
+  PRED_HORIZONS.forEach(function (h) {
+    var s = stats[h];
+    var hitRate = s.judged ? s.hits / s.judged * 100 : null;
+    var baseRate = s.matured ? s.baseHits / s.matured * 100 : null;
+    out.horizons[h] = {
+      judged: s.judged, hits: s.hits, neutral: s.neutral, pending: s.pending,
+      matured: s.matured, baseHits: s.baseHits, hitRate: hitRate, baseRate: baseRate,
+      edge: (hitRate != null && baseRate != null) ? hitRate - baseRate : null,
+      beatsBase: (hitRate != null && baseRate != null) ? hitRate > baseRate : null
     };
   });
   return out;
@@ -1265,7 +1306,8 @@ if (typeof module !== "undefined" && module.exports) {
     PRED_HORIZONS: PRED_HORIZONS, PRED_WEIGHTS: PRED_WEIGHTS,
     predictHorizons: predictHorizons, predDirection: predDirection,
     overnightFactor: overnightFactor, relativeStrengthPp: relativeStrengthPp,
-    backtestPrediction: backtestPrediction, predictionSlotFor: predictionSlotFor,
+    backtestPrediction: backtestPrediction, aggregateBacktests: aggregateBacktests,
+    predictionSlotFor: predictionSlotFor,
     prunePredictionSnapshots: prunePredictionSnapshots,
     evaluatePredictionSnapshots: evaluatePredictionSnapshots,
     APP_VERSION: APP_VERSION, versionMismatchAction: versionMismatchAction,
@@ -3440,7 +3482,8 @@ if (typeof document !== "undefined") (function () {
   /* ---- v0.5.0 漲跌預測（自選股） ---- */
   var LS_PRED = "ghmd-pwa-predictions-v1";
   var predState = { running: false, cancel: false, ran: false, market: null,
-    results: null, slotInfo: null, errors: [], priceByCode: {}, backtests: {} };
+    results: null, slotInfo: null, errors: [], priceByCode: {}, backtests: {},
+    backtestAggCache: null };
   function loadPredSnapshots() {
     try {
       var raw = JSON.parse(localStorage.getItem(LS_PRED) || "{}");
@@ -3652,6 +3695,38 @@ if (typeof document !== "undefined") (function () {
         });
       }).catch(function (e) { predShowError(e); });
   }
+
+  /* 回測彙總當日快取：以逐檔代號+基準日+回測期間為 key，同日重繪不重算 */
+  function getBacktestAggregate(results) {
+    var key = (results || []).map(function (r) {
+      return r.code + "@" + (r.baseDate || "") + ":" +
+        (r.backtest ? r.backtest.from + "~" + r.backtest.to : "none");
+    }).join("|");
+    var c = predState.backtestAggCache;
+    if (c && c.key === key) return c.agg;
+    var agg = aggregateBacktests(results || []);
+    predState.backtestAggCache = { key: key, agg: agg };
+    return agg;
+  }
+  function btRateText(b) {
+    if (!b || b.hitRate == null) return "無資料";
+    return b.hitRate.toFixed(1) + "%（基準 " +
+      (b.baseRate == null ? "無資料" : b.baseRate.toFixed(1) + "%") + "）";
+  }
+  /* 逐檔回測明細（可展開）：summary 顯示 20 日，展開四天期 */
+  function predBacktestCell(r) {
+    if (!r.backtest) return "無資料（歷史不足）";
+    var b20 = r.backtest.horizons[20];
+    var lines = PRED_HORIZONS.map(function (h) {
+      var b = r.backtest.horizons[h];
+      return h + "日 " + btRateText(b) +
+        (b ? "・判定 " + b.judged + "・中性 " + b.neutral : "") +
+        (b && b.beatsBase === false ? "・<b>無優勢</b>" : "");
+    }).join("<br>");
+    return '<details class="pred-bt"><summary>20日 ' + btRateText(b20) +
+      "（點開四天期）</summary>" + lines +
+      "<br>期間 " + esc(r.backtest.from) + " – " + esc(r.backtest.to) + "</details>";
+  }
   function renderPrediction() {
     var el = $("predResult");
     var market = predState.market, results = predState.results;
@@ -3690,21 +3765,18 @@ if (typeof document !== "undefined") (function () {
     if (results && results.length) {
       html += '<div class="tablewrap"><table class="tbl"><thead><tr><th>股票</th><th>收盤（基準日）</th>' +
         "<th>進場分數</th><th>1日</th><th>5日</th><th>10日</th><th>20日</th>" +
-        "<th>回測20日命中（基準）</th></tr></thead><tbody>" +
+        "<th>回測正確率（歷史）</th></tr></thead><tbody>" +
         results.map(function (r) {
           if (!r.pred) return '<tr data-pred-code="' + esc(r.code) + '" style="cursor:pointer"><td>' +
             esc(r.code) + " " + esc(r.name) + '</td><td colspan="7">' +
             esc(r.error || "歷史不足 65 個交易日，無法預測") + "</td></tr>";
-          var bt = r.backtest && r.backtest.horizons[20];
           return '<tr data-pred-code="' + esc(r.code) + '" style="cursor:pointer"><td>' +
             esc(r.code) + " " + esc(r.name) + "</td><td>" + fmt(r.close) + "（" +
             esc(r.baseDate) + "）</td><td>" + r.score + "</td>" +
             PRED_HORIZONS.map(function (h) { return "<td>" + predProbCell(r.pred[h]) + "</td>"; }).join("") +
-            "<td>" + (bt && bt.hitRate != null
-              ? bt.hitRate.toFixed(0) + "%（" + bt.baseRate.toFixed(0) + "%，判定 " + bt.judged + " 次）"
-              : "無資料") + "</td></tr>";
+            "<td>" + predBacktestCell(r) + "</td></tr>";
         }).join("") + "</tbody></table></div>" +
-        '<p class="note">機率為未來 N 個交易日收盤高於基準日收盤的模型機率；≥55% 偏多、≤45% 偏空、其餘中性。點列進個股分析看四天期回測明細。</p>';
+        '<p class="note">機率為未來 N 個交易日收盤高於基準日收盤的模型機率；≥55% 偏多、≤45% 偏空、其餘中性。點列進個股分析；「回測正確率」欄可點開看逐檔四天期明細。</p>';
     } else if (!predState.running) {
       var todaySnaps = snaps.filter(function (s) { return s.date === now.date; });
       html += '<p class="empty">' + (todaySnaps.length
@@ -3735,10 +3807,44 @@ if (typeof document !== "undefined") (function () {
               ? (s.market.overnightPct >= 0 ? "+" : "") + s.market.overnightPct.toFixed(2) + "%" : "無資料");
         }).join("；") + "。</p>";
     }
+
+    // 歷史回測正確率（自選股彙總）——與下方快照累積命中率區分
+    if (results && results.length) {
+      var agg = getBacktestAggregate(results);
+      if (agg) {
+        var weakAgg = PRED_HORIZONS.filter(function (h) {
+          return agg.horizons[h].beatsBase === false;
+        });
+        html += "<h3>歷史回測正確率（自選股彙總，歷史逐日模擬）</h3>" +
+          '<div class="tablewrap"><table class="tbl"><thead><tr><th>天期</th><th>回測命中率</th>' +
+          "<th>永遠猜漲基準</th><th>差（百分點）</th><th>方向性樣本</th><th>中性</th><th>判定</th></tr></thead><tbody>" +
+          PRED_HORIZONS.map(function (h) {
+            var b = agg.horizons[h];
+            return "<tr><td>" + h + " 個交易日</td><td>" +
+              (b.hitRate == null ? "無資料" : b.hitRate.toFixed(1) + "%") + "</td><td>" +
+              (b.baseRate == null ? "無資料" : b.baseRate.toFixed(1) + "%") + "</td><td>" +
+              (b.edge == null ? "無資料" : (b.edge >= 0 ? "+" : "") + b.edge.toFixed(1)) +
+              "</td><td>" + b.judged + "</td><td>" + b.neutral + "</td><td>" +
+              (b.beatsBase == null ? "無資料" : b.beatsBase ? "優於基準" : "<b>無優勢</b>") +
+              "</td></tr>";
+          }).join("") + "</tbody></table></div>" +
+          '<p class="note">彙總 ' + agg.stocks + " 檔自選股" +
+          (agg.skipped ? "（另 " + agg.skipped + " 檔歷史不足未納入）" : "") +
+          "，回測期間 " + esc(agg.from || "無資料") + " – " + esc(agg.to || "無資料") +
+          "（逐檔期間略有不同）；命中率以方向性樣本加權彙總（非逐檔平均）。" +
+          "口徑：逐日只用當日以前資料模擬（無未來函數），只含進場分數＋相對強度" +
+          "（法人／隔夜因子無歷史序列，與上方即時預測口徑不同）；" +
+          "命中＝偏多且之後報酬&gt;0 或偏空且報酬&lt;0（未含息），中性不計命中率分母、另外列；" +
+          "逐日重疊樣本（相鄰日天期重疊），有效獨立樣本較少，命中率僅供參考。" +
+          (weakAgg.length ? "<b>注意：" + weakAgg.join("、") +
+            " 日天期彙總命中率未優於「永遠猜漲」基準，此天期預測無優勢，請勿依賴。</b>" : "") +
+          "此為歷史模擬，與下方「預測快照累積命中率」（上線後每日預測的真實結果對照）不同。</p>";
+      }
+    }
     // 快照真實命中率
     if (snaps.length && Object.keys(predState.priceByCode).length) {
       var ev = evaluatePredictionSnapshots(snaps, predState.priceByCode);
-      html += "<h3>預測快照累積命中率（真實結果對照）</h3>" +
+      html += "<h3>預測快照累積命中率（上線後真實結果對照）</h3>" +
         '<div class="tablewrap"><table class="tbl"><thead><tr><th>天期</th><th>已判定</th><th>命中率</th><th>中性</th><th>尚未到期</th></tr></thead><tbody>' +
         PRED_HORIZONS.map(function (h) {
           var s = ev[h];
@@ -3758,6 +3864,9 @@ if (typeof document !== "undefined") (function () {
     el.innerHTML = html;
     Array.prototype.forEach.call(el.querySelectorAll("[data-pred-code]"), function (tr) {
       tr.addEventListener("click", function () { openAnalysis(tr.getAttribute("data-pred-code")); });
+    });
+    Array.prototype.forEach.call(el.querySelectorAll("details.pred-bt"), function (d) {
+      d.addEventListener("click", function (ev) { ev.stopPropagation(); });
     });
   }
   function maybeAutoPrediction() {
